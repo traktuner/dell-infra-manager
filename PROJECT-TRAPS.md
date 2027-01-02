@@ -39,6 +39,9 @@
   technology handle nested interactive controls inconsistently, especially on touch devices. Use a
   non-interactive card with a separate full-card link layer and keep action buttons above that layer.
   This applies to `frontend/src/lib/components/ServerCard.svelte`.
+- **Keep the legacy column shape of `server_cache` during migrations.** Released binaries
+  map `SELECT *` into a fixed Go struct after an appliance rollback. Add cache metadata in
+  a separate table, as in `backend/database/migrations/006_bios_console.sql`.
 
 ## Working style here
 

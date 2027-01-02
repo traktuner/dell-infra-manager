@@ -2,9 +2,11 @@ package redfish
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -14,6 +16,7 @@ import (
 type IDRACJob struct {
 	ID              string `json:"Id"`
 	Name            string `json:"Name"`
+	JobType         string `json:"JobType"`
 	JobState        string `json:"JobState"`
 	PercentComplete int    `json:"PercentComplete"`
 	Message         string `json:"Message"`
@@ -23,15 +26,17 @@ type IDRACJob struct {
 
 // jobsCollection holds the inline-expanded Members from $expand=*.
 type jobsCollection struct {
-	Members []IDRACJob `json:"Members"`
+	Members  []IDRACJob `json:"Members"`
+	Count    *int       `json:"Members@odata.count"`
+	NextLink string     `json:"Members@odata.nextLink"`
 }
 
 // GetJobs fetches all iDRAC jobs in a single Redfish call using $expand=*,
 // which inlines each Job's full payload into the collection response.
 // This avoids the N+1 fan-out we'd otherwise need to dereference Members refs.
 func (c *Client) GetJobs() ([]IDRACJob, error) {
-	var col jobsCollection
-	if err := c.get("/Managers/iDRAC.Embedded.1/Jobs?$expand=*($levels=1)", &col); err != nil {
+	col, err := c.getJobsCollection()
+	if err != nil {
 		return nil, err
 	}
 	// Most-recently-started first. iDRAC sometimes uses "TIME_NA" as a placeholder
@@ -45,7 +50,34 @@ func (c *Client) GetJobs() ([]IDRACJob, error) {
 	return col.Members, nil
 }
 
-var ErrJobGone = errors.New("iDRAC no longer lists this job")
+// GetCompleteJobQueue provides a snapshot for comparing job IDs across a
+// firmware upload. Partial or unexpanded collections cannot prove a job is new.
+func (c *Client) GetCompleteJobQueue() ([]IDRACJob, error) {
+	col, err := c.getJobsCollection()
+	if err != nil {
+		return nil, err
+	}
+	if col.Members == nil || col.NextLink != "" || (col.Count != nil && *col.Count != len(col.Members)) {
+		return nil, errors.New("iDRAC returned an incomplete job queue")
+	}
+	for _, job := range col.Members {
+		if job.ID == "" {
+			return nil, errors.New("iDRAC did not return expanded jobs")
+		}
+	}
+	return col.Members, nil
+}
+
+func (c *Client) getJobsCollection() (jobsCollection, error) {
+	var col jobsCollection
+	err := c.get("/Managers/iDRAC.Embedded.1/Jobs?$expand=*($levels=1)", &col)
+	return col, err
+}
+
+var (
+	ErrJobGone              = errors.New("iDRAC no longer lists this job")
+	ErrJobDeleteUnreachable = errors.New("could not reach iDRAC to delete the job")
+)
 
 const jobPath = "/Managers/iDRAC.Embedded.1/Jobs/"
 
@@ -84,10 +116,16 @@ func (c *Client) DeleteJob(location string) error {
 	}
 	resp, err := c.delete(path)
 	if err != nil {
+		var network *net.OpError
+		var timeout net.Error
+		if errors.As(err, &network) || (errors.As(err, &timeout) && timeout.Timeout()) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return fmt.Errorf("%w: %w", ErrJobDeleteUnreachable, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("delete job was not confirmed (%d): %s", resp.StatusCode, string(b))
 	}

@@ -93,6 +93,15 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 
 		// Console: SSH/SOL (fallback)
 		api.GET("/servers/:id/console", console.Connect)
+		hostKey := api.Group("/servers/:id/console/host-key", func(c *gin.Context) {
+			if !cfg.Auth.Enabled {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "enable proxy authentication to change SSH host keys"})
+				return
+			}
+			c.Next()
+		})
+		hostKey.GET("", console.InspectHostKey)
+		hostKey.DELETE("", console.ForgetHostKey)
 
 		// Console: VNC/KVM via noVNC. /enable is idempotent — call it on every
 		// open; it reads iDRAC state and only PATCHes when (re)configuration is needed.

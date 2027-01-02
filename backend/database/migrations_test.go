@@ -2,6 +2,8 @@ package database
 
 import (
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/jmoiron/sqlx"
@@ -53,7 +55,7 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 	}
 	var bios string
 	var fetched *int64
-	if err := db.QueryRow(`SELECT bios_json, bios_fetched_at FROM server_cache WHERE server_id='old'`).Scan(&bios, &fetched); err != nil ||
+	if err := db.QueryRow(`SELECT bios_json, bios_fetched_at FROM server_cache LEFT JOIN bios_cache_metadata USING (server_id) WHERE server_id='old'`).Scan(&bios, &fetched); err != nil ||
 		bios != `{"fixture":true}` || fetched != nil {
 		t.Fatalf("migration did not preserve legacy BIOS data as expired, %v", err)
 	}
@@ -62,7 +64,7 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 		status != "running" || idrac != "JID_staged" {
 		t.Fatalf("migration changed existing staged job, %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO console_host_keys VALUES ('old','fixture.invalid:22','fixture')`); err != nil {
+	if _, err := db.Exec(`INSERT INTO console_host_keys VALUES ('old','fixture.invalid:22','fixture','ssh-ed25519')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`DELETE FROM servers WHERE id='old'`); err != nil {
@@ -71,5 +73,26 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 	var count int
 	if err := db.Get(&count, `SELECT COUNT(*) FROM console_host_keys`); err != nil || count != 0 {
 		t.Fatalf("deleting server left a host key row: count=%d, %v", count, err)
+	}
+}
+
+func TestMigrationKeepsLegacyServerCacheSelectStarShape(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "rollback.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query("SELECT * FROM server_cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Fields("server_id system_json thermal_json power_json firmware_json storage_json bios_json bios_registry_json virtualmedia_json last_seen status")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("legacy SELECT * expects %v, got %v", want, got)
 	}
 }

@@ -13,21 +13,30 @@ import (
 )
 
 type Client struct {
-	ctx        context.Context
-	baseURL    string
-	username   string
-	password   string
-	httpClient *http.Client
+	ctx          context.Context
+	baseURL      string
+	username     string
+	password     string
+	httpClient   *http.Client
+	uploadClient *http.Client
 }
 
 // Redfish uses per-request Basic authentication. Keep its credentials on the
 // handle while the HTTP clients reuse connections per endpoint and TLS policy.
-var (
-	verifiedHTTPClient   = newHTTPClient(true)
-	unverifiedHTTPClient = newHTTPClient(false)
+const (
+	requestTimeout              = 30 * time.Second
+	firmwareUploadTimeout       = 30 * time.Minute
+	firmwareUploadHeaderTimeout = 5 * time.Minute
 )
 
-func newHTTPClient(tlsVerify bool) *http.Client {
+var (
+	verifiedHTTPClient     = newHTTPClient(true, requestTimeout, requestTimeout)
+	unverifiedHTTPClient   = newHTTPClient(false, requestTimeout, requestTimeout)
+	verifiedUploadClient   = newUploadClient(true)
+	unverifiedUploadClient = newUploadClient(false)
+)
+
+func newHTTPClient(tlsVerify bool, totalTimeout, headerTimeout time.Duration) *http.Client {
 	transport := &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: !tlsVerify}, //nolint:gosec
 		ForceAttemptHTTP2:     true,
@@ -35,22 +44,29 @@ func newHTTPClient(tlsVerify bool) *http.Client {
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
 	}
-	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	return &http.Client{Transport: transport, Timeout: totalTimeout}
+}
+
+func newUploadClient(tlsVerify bool) *http.Client {
+	client := newHTTPClient(tlsVerify, firmwareUploadTimeout, firmwareUploadHeaderTimeout)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client
 }
 
 func NewClient(hostname string, port int, username, password string, tlsVerify bool) *Client {
-	httpClient := unverifiedHTTPClient
+	httpClient, uploadClient := unverifiedHTTPClient, unverifiedUploadClient
 	if tlsVerify {
-		httpClient = verifiedHTTPClient
+		httpClient, uploadClient = verifiedHTTPClient, verifiedUploadClient
 	}
 	return &Client{
-		ctx:        context.Background(),
-		baseURL:    "https://" + net.JoinHostPort(hostname, strconv.Itoa(port)) + "/redfish/v1",
-		username:   username,
-		password:   password,
-		httpClient: httpClient,
+		ctx:          context.Background(),
+		baseURL:      "https://" + net.JoinHostPort(hostname, strconv.Itoa(port)) + "/redfish/v1",
+		username:     username,
+		password:     password,
+		httpClient:   httpClient,
+		uploadClient: uploadClient,
 	}
 }
 
@@ -105,15 +121,15 @@ func (c *Client) get(path string, out interface{}) error {
 }
 
 func (c *Client) post(path string, body io.Reader, contentType string) (*http.Response, error) {
-	return c.postWithLength(path, body, contentType, -1)
+	req, err := c.newPOST(c.requestContext(), path, body, contentType, -1)
+	if err != nil {
+		return nil, err
+	}
+	return c.httpClient.Do(req)
 }
 
-func (c *Client) postWithLength(path string, body io.Reader, contentType string, contentLength int64) (*http.Response, error) {
-	return c.postWithLengthAndTimeout(path, body, contentType, contentLength, c.httpClient.Timeout)
-}
-
-func (c *Client) postWithLengthAndTimeout(path string, body io.Reader, contentType string, contentLength int64, timeout time.Duration) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost, c.baseURL+path, body)
+func (c *Client) newPOST(ctx context.Context, path string, body io.Reader, contentType string, contentLength int64) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -125,9 +141,7 @@ func (c *Client) postWithLengthAndTimeout(path string, body io.Reader, contentTy
 	if contentLength >= 0 {
 		req.ContentLength = contentLength
 	}
-	client := *c.httpClient
-	client.Timeout = timeout
-	return client.Do(req)
+	return req, nil
 }
 
 func (c *Client) patch(path string, body io.Reader) (*http.Response, error) {

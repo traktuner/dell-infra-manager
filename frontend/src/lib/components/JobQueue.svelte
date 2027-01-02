@@ -41,6 +41,9 @@
 					<td class="py-3 pr-4 text-zinc-300 font-mono text-xs">{job.type}</td>
 					<td class="py-3 pr-4">
 						<StatusBadge status={job.status} size="sm" />
+						{#if job.status === 'running' && job.result}
+							<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+						{/if}
 					</td>
 					<td class="py-3 pr-4 w-32">
 						{#if job.status === 'running'}
@@ -84,6 +87,9 @@
 			<div class="flex items-start justify-between gap-3">
 				<span class="break-all font-mono text-xs text-zinc-300">{job.type}</span>
 				<StatusBadge status={job.status} size="sm" />
+				{#if job.status === 'running' && job.result}
+					<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+				{/if}
 			</div>
 			{#if job.status === 'running'}
 				<div class="mt-3 h-1.5 w-full rounded-full bg-zinc-800"><div class="h-1.5 w-1/2 rounded-full bg-blue-500"></div></div>

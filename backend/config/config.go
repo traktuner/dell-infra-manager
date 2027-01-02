@@ -2,6 +2,8 @@ package config
 
 import (
 	"log"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -57,44 +59,54 @@ type DellConfig struct {
 }
 
 func Load() *Config {
-	viper.SetConfigName("config")
-	viper.SetConfigType("yaml")
-	viper.AddConfigPath("/data")
-	viper.AddConfigPath(".")
+	v := viper.New()
+	v.SetConfigName("config")
+	v.SetConfigType("yaml")
+	v.AddConfigPath("/data")
+	v.AddConfigPath(".")
 
-	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	viper.AutomaticEnv()
+	v.SetEnvKeyReplacer(strings.NewReplacer("SERVER.PORT", "DELL_INFRA_MANAGER_SERVER_PORT", ".", "_"))
+	v.AutomaticEnv()
 
-	setDefaults()
+	setDefaults(v)
 
-	if err := viper.ReadInConfig(); err != nil {
+	if err := v.ReadInConfig(); err != nil {
 		log.Printf("config file not found, using defaults: %v", err)
 	}
 
 	var cfg Config
-	if err := viper.Unmarshal(&cfg); err != nil {
+	if err := v.Unmarshal(&cfg); err != nil {
 		log.Fatalf("failed to unmarshal config: %v", err)
+	}
+	// Kubernetes injects SERVER_PORT=tcp://... for a Service named "server".
+	// Keep accepting a legacy numeric override without treating service links as ports.
+	if os.Getenv("DELL_INFRA_MANAGER_SERVER_PORT") == "" {
+		if port := os.Getenv("SERVER_PORT"); port != "" {
+			if _, err := strconv.ParseUint(port, 10, 16); err == nil {
+				cfg.Server.Port = port
+			}
+		}
 	}
 	return &cfg
 }
 
-func setDefaults() {
-	viper.SetDefault("server.port", "8080")
-	viper.SetDefault("server.host", "0.0.0.0")
-	viper.SetDefault("database.path", "/data/database.sqlite")
-	viper.SetDefault("security.master_key_path", "/data/master.key")
-	viper.SetDefault("polling.system_interval_seconds", 30)
-	viper.SetDefault("polling.thermal_interval_seconds", 60)
-	viper.SetDefault("polling.power_interval_seconds", 30)
-	viper.SetDefault("polling.bios_interval_hours", 1)
-	viper.SetDefault("polling.firmware_interval_hours", 6)
-	viper.SetDefault("polling.storage_interval_minutes", 10)
-	viper.SetDefault("polling.job_queue_interval_seconds", 15)
-	viper.SetDefault("polling.catalog_update_hour", 3)
-	viper.SetDefault("dell_catalog.url", "https://downloads.dell.com/catalog/Catalog.xml.gz")
-	viper.SetDefault("dell_catalog.cache_path", "/data/catalog.xml.gz")
-	viper.SetDefault("auth.enabled", false)
-	viper.SetDefault("auth.user_header", "X-Auth-Request-Email")
-	viper.SetDefault("auth.name_header", "X-Auth-Request-User")
-	viper.SetDefault("auth.group_header", "X-Auth-Request-Groups")
+func setDefaults(v *viper.Viper) {
+	v.SetDefault("server.port", "8080")
+	v.SetDefault("server.host", "0.0.0.0")
+	v.SetDefault("database.path", "/data/database.sqlite")
+	v.SetDefault("security.master_key_path", "/data/master.key")
+	v.SetDefault("polling.system_interval_seconds", 30)
+	v.SetDefault("polling.thermal_interval_seconds", 60)
+	v.SetDefault("polling.power_interval_seconds", 30)
+	v.SetDefault("polling.bios_interval_hours", 1)
+	v.SetDefault("polling.firmware_interval_hours", 6)
+	v.SetDefault("polling.storage_interval_minutes", 10)
+	v.SetDefault("polling.job_queue_interval_seconds", 15)
+	v.SetDefault("polling.catalog_update_hour", 3)
+	v.SetDefault("dell_catalog.url", "https://downloads.dell.com/catalog/Catalog.xml.gz")
+	v.SetDefault("dell_catalog.cache_path", "/data/catalog.xml.gz")
+	v.SetDefault("auth.enabled", false)
+	v.SetDefault("auth.user_header", "X-Auth-Request-Email")
+	v.SetDefault("auth.name_header", "X-Auth-Request-User")
+	v.SetDefault("auth.group_header", "X-Auth-Request-Groups")
 }

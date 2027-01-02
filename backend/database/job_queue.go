@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"sync"
 
 	"github.com/jmoiron/sqlx"
@@ -19,9 +20,13 @@ func TryLockJobQueue(serverID string) (release func(), ok bool) {
 
 // InvalidateBIOS also prevents a fetch started before the job completed from
 // refilling the cache with the old BIOS data.
-func InvalidateBIOS(tx *sqlx.Tx, serverID string) error {
-	_, err := tx.Exec(`UPDATE server_cache SET bios_json=NULL, bios_registry_json=NULL,
-		bios_fetched_at=NULL, bios_registry_fetched_at=NULL, bios_generation=bios_generation+1
-		WHERE server_id=?`, serverID)
+func InvalidateBIOS(ctx context.Context, tx *sqlx.Tx, serverID string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE server_cache SET bios_json=NULL, bios_registry_json=NULL
+		WHERE server_id=?`, serverID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO bios_cache_metadata (server_id, generation) VALUES (?, 1)
+		ON CONFLICT(server_id) DO UPDATE SET bios_fetched_at=NULL, bios_registry_fetched_at=NULL,
+		generation=generation+1`, serverID)
 	return err
 }

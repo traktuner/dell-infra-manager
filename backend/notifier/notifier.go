@@ -7,8 +7,7 @@
 //   - "job_failed"         → an iDRAC job ended with state Failed
 //   - "firmware_updates"   → new firmware versions available (digest, daily)
 //
-// Offline, job and digest alerts have a cooldown. Health alerts are sent on
-// transitions into Critical.
+// Alerts have a cooldown. Recovery clears the cooldown for offline and critical health alerts.
 package notifier
 
 import (
@@ -37,6 +36,7 @@ const smtpTimeout = 15 * time.Second
 
 type notification struct {
 	event, serverID, subject, body string
+	clear                          bool
 }
 
 type Notifier struct {
@@ -57,6 +57,12 @@ func (n *Notifier) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if msg.clear {
+				if _, err := n.db.ExecContext(ctx, `DELETE FROM notification_dedup WHERE server_id=? AND event=?`, msg.serverID, msg.event); err != nil {
+					log.Printf("notifier: clear %s cooldown: %v", msg.event, err)
+				}
+				continue
+			}
 			n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body)
 		}
 	}
@@ -65,9 +71,18 @@ func (n *Notifier) Run(ctx context.Context) {
 // SendAsync keeps SMTP delays out of the polling loop.
 func (n *Notifier) SendAsync(event, serverID, subject, body string) {
 	select {
-	case n.pending <- notification{event, serverID, subject, body}:
+	case n.pending <- notification{event: event, serverID: serverID, subject: subject, body: body}:
 	default:
 		log.Printf("notifier: queue full, dropped %s alert", event)
+	}
+}
+
+// ClearDedup clears a server event's cooldown in the same order as queued
+// emails, so an earlier in-flight send cannot restore the cleared cooldown.
+func (n *Notifier) ClearDedup(ctx context.Context, event, serverID string) {
+	select {
+	case n.pending <- notification{event: event, serverID: serverID, clear: true}:
+	case <-ctx.Done():
 	}
 }
 
@@ -135,9 +150,7 @@ func (n *Notifier) send(ctx context.Context, event, serverID, subject, body stri
 	if dedupKey == "" {
 		dedupKey = "_global"
 	}
-	// Critical health is already gated on the transition into Critical.
-	dedup := event != "health_critical"
-	if dedup && n.recentlySent(dedupKey, event) {
+	if n.recentlySent(dedupKey, event) {
 		return
 	}
 
@@ -151,9 +164,7 @@ func (n *Notifier) send(ctx context.Context, event, serverID, subject, body stri
 		log.Printf("notifier: SMTP send failed: %v", err)
 		return
 	}
-	if dedup {
-		n.markSent(dedupKey, event)
-	}
+	n.markSent(dedupKey, event)
 	log.Printf("notifier: %s [%s] sent to %d recipient(s)", event, dedupKey, len(recipients))
 }
 

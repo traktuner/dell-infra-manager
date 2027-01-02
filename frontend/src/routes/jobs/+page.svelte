@@ -25,8 +25,15 @@
 	onMount(() => {
 		load();
 		const unsub = wsManager.on('job_update', (e: WSEvent) => {
-			const d = e.data as { job_id?: string; percent?: number; message?: string; finished?: boolean };
-			if (d.finished) {
+			const d = e.data as {
+				job_id?: string;
+				percent?: number;
+				message?: string;
+				finished?: boolean;
+				outcome_unknown?: boolean;
+				idrac_location?: string;
+			};
+			if (d.finished || d.outcome_unknown || d.idrac_location) {
 				api.jobs.all().then((rows) => { jobs = rows; }).catch((e: Error) => { error = e.message; });
 			}
 			if (d.job_id) {
@@ -98,6 +105,9 @@
 						<td class="px-5 py-3 text-zinc-400 font-mono text-xs">{job.type}</td>
 						<td class="px-5 py-3">
 							<StatusBadge status={job.status} size="sm" />
+							{#if job.status === 'running' && job.result}
+								<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+							{/if}
 						</td>
 						<td class="px-5 py-3 w-36">
 							{#if job.status === 'running' && prog}
@@ -154,6 +164,9 @@
 						<p class="break-all font-mono text-xs text-zinc-500">{job.type}</p>
 					</div>
 					<StatusBadge status={job.status} size="sm" />
+					{#if job.status === 'running' && job.result}
+						<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+					{/if}
 				</div>
 				{#if job.status === 'running' && prog}
 					<div class="mt-4 space-y-1">

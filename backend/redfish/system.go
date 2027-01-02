@@ -39,15 +39,17 @@ func (c *Client) GetSystem() (*SystemInfo, error) {
 	return &s, nil
 }
 
-// ReadSystemHardware fills the fields that only change when hardware changes.
-func (c *Client) ReadSystemHardware(s *SystemInfo) {
+// ReadSystemHardware fills hardware details and reports whether both reads succeeded.
+func (c *Client) ReadSystemHardware(s *SystemInfo) bool {
+	memoryOK, processorsOK := false, false
 	// Best-effort enrichment: find the first populated DIMM for memory type/speed.
 	// Probe up to 8 slots sequentially — first slot is usually populated, so
 	// this is typically a single extra round-trip.
 	var memCol struct {
 		Members []ODataRef `json:"Members"`
 	}
-	if c.get("/Systems/System.Embedded.1/Memory", &memCol) == nil {
+	if c.get("/Systems/System.Embedded.1/Memory", &memCol) == nil && memCol.Members != nil {
+		memoryOK = true
 		max := 8
 		if len(memCol.Members) < max {
 			max = len(memCol.Members)
@@ -61,11 +63,13 @@ func (c *Client) ReadSystemHardware(s *SystemInfo) {
 				} `json:"Status"`
 			}
 			if c.get(stripBaseURL(memCol.Members[i].ID), &d) != nil {
+				memoryOK = false
 				continue
 			}
 			if d.Status.State == "Enabled" && d.MemoryDeviceType != "" {
 				s.MemoryType = d.MemoryDeviceType
 				s.MemorySpeedMHz = d.OperatingSpeedMhz
+				memoryOK = true
 				break
 			}
 		}
@@ -75,15 +79,17 @@ func (c *Client) ReadSystemHardware(s *SystemInfo) {
 	var procCol struct {
 		Members []ODataRef `json:"Members"`
 	}
-	if c.get("/Systems/System.Embedded.1/Processors", &procCol) == nil && len(procCol.Members) > 0 {
-		var p struct {
-			TotalCores   int `json:"TotalCores"`
-			TotalThreads int `json:"TotalThreads"`
-		}
-		if c.get(stripBaseURL(procCol.Members[0].ID), &p) == nil {
+	if c.get("/Systems/System.Embedded.1/Processors", &procCol) == nil && procCol.Members != nil {
+		processorsOK = true
+		if len(procCol.Members) > 0 {
+			var p struct {
+				TotalCores   int `json:"TotalCores"`
+				TotalThreads int `json:"TotalThreads"`
+			}
+			processorsOK = c.get(stripBaseURL(procCol.Members[0].ID), &p) == nil
 			s.CoresPerCPU = p.TotalCores
 			s.ThreadsPerCPU = p.TotalThreads
 		}
 	}
-
+	return memoryOK && processorsOK
 }

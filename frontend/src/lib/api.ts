@@ -140,6 +140,11 @@ export const api = {
 			),
 		clear: (id: string) => request<{ ok: boolean }>('DELETE', `/servers/${id}/eventlog`)
 	},
+	console: {
+		hostKey: (id: string) => request<SSHHostKeyChange>('GET', `/servers/${id}/console/host-key`),
+		forgetHostKey: (id: string, change: SSHHostKeyChange) =>
+			request<void>('DELETE', `/servers/${id}/console/host-key`, change)
+	},
 	vnc: {
 		/** Idempotent: returns port + token, configures iDRAC only if needed. */
 		enable: (id: string) =>
@@ -213,4 +218,9 @@ export type NotificationSettings = {
 
 export type NotificationSettingsInput = Omit<NotificationSettings, 'updated_at' | 'has_password'> & {
 	smtp_password?: string;
+};
+
+export type SSHHostKeyChange = {
+	old_fingerprint: string;
+	new_fingerprint: string;
 };

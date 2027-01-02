@@ -39,6 +39,8 @@ func (n *recordingNotifier) SendAsync(event, serverID, subject, body string) {
 	n.Send(event, serverID, subject, body)
 }
 
+func (n *recordingNotifier) ClearDedup(context.Context, string, string) {}
+
 func newTestPool(t *testing.T) (*Pool, *recordingNotifier) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "worker.db")
@@ -138,7 +140,7 @@ func TestSystemPollDebouncesOfflineAndAlertsOnCriticalTransitions(t *testing.T) 
 	poll("Critical", "online")
 	poll("OK", "online")
 	poll("Critical", "online")
-	if got := strings.Join(notifier.events, " "); got != "health_critical:test server_offline:test health_critical:test" {
+	if got := strings.Join(notifier.events, " "); got != "health_critical:test health_critical:test health_critical:test server_offline:test health_critical:test health_critical:test" {
 		t.Fatalf("unexpected alert sequence %q", got)
 	}
 }
@@ -187,7 +189,10 @@ func TestRecoveryKeepsStagedJobsAndPollerFinishesTerminalJobs(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	pool.checkJobs(client, "test")
+	var misses map[string]int
+	for range 3 {
+		misses = pool.checkJobs(t.Context(), client, "test", misses)
+	}
 	for _, id := range []string{"errors", "reboot", "gone"} {
 		checkStatus(id, models.JobStatusFailed)
 	}

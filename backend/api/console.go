@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -50,6 +49,12 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
 		return
 	}
+	address := net.JoinHostPort(s.Hostname, h.sshPort)
+	pin, err := h.loadHostKey(c.Request.Context(), id, address)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not load SSH host key"})
+		return
+	}
 	password, err := crypto.Decrypt(s.Password)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "credential decrypt failed"})
@@ -70,13 +75,14 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 
 	// Connect to iDRAC SSH.
 	sshCfg := &gossh.ClientConfig{
-		User:            s.Username,
-		Auth:            []gossh.AuthMethod{gossh.Password(password)},
-		HostKeyCallback: h.hostKeyCallback(ctx, id),
-		Timeout:         15 * time.Second,
+		User:              s.Username,
+		Auth:              []gossh.AuthMethod{gossh.Password(password)},
+		HostKeyCallback:   h.hostKeyCallback(ctx, id),
+		HostKeyAlgorithms: hostKeyAlgorithms(pin.KeyType),
+		Timeout:           15 * time.Second,
 	}
 	// iDRAC SSH is always on port 22 regardless of the configured HTTPS port.
-	sshClient, err := dialConsole(ctx, net.JoinHostPort(s.Hostname, h.sshPort), sshCfg)
+	sshClient, err := dialConsole(ctx, address, sshCfg)
 	if err != nil {
 		_ = wsConn.Write(ctx, websocket.MessageText,
 			[]byte("\r\n\x1b[31mSSH connection failed: "+err.Error()+"\x1b[0m\r\n"))
@@ -176,27 +182,6 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 	}
 done:
 	log.Printf("console[%s] session closed", s.Name)
-}
-
-// hostKeyCallback trusts the first key received for this server. Later
-// connections must present the same key before SSH sends the password.
-func (h *ConsoleHandler) hostKeyCallback(ctx context.Context, serverID string) gossh.HostKeyCallback {
-	return func(host string, _ net.Addr, key gossh.PublicKey) error {
-		fingerprint := gossh.FingerprintSHA256(key)
-		if _, err := h.db.ExecContext(ctx, `INSERT INTO console_host_keys (server_id, host, fingerprint)
-			VALUES (?, ?, ?) ON CONFLICT(server_id, host) DO NOTHING`, serverID, host, fingerprint); err != nil {
-			return err
-		}
-		var expected string
-		if err := h.db.GetContext(ctx, &expected, `SELECT fingerprint FROM console_host_keys WHERE server_id=? AND host=?`,
-			serverID, host); err != nil {
-			return err
-		}
-		if expected != fingerprint {
-			return fmt.Errorf("SSH host key changed for %s", host)
-		}
-		return nil
-	}
 }
 
 func dialConsole(ctx context.Context, address string, cfg *gossh.ClientConfig) (*gossh.Client, error) {

@@ -30,6 +30,7 @@ type notificationSender interface {
 	LoadSettings() (*models.NotificationSettings, error)
 	Send(event, serverID, subject, body string)
 	SendAsync(event, serverID, subject, body string)
+	ClearDedup(ctx context.Context, event, serverID string)
 }
 
 func New(db *sqlx.DB, hub *api.Hub, cfg *config.Config, n notificationSender) *Pool {
@@ -145,8 +146,7 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 	}
 	client := redfish.NewClient(s.Hostname, s.Port, s.Username, password, s.TLSVerify).WithContext(ctx)
 	var system systemPollState
-	_ = p.db.Get(&system.health, `SELECT COALESCE(json_extract(system_json, '$.Status.Health'), '')
-		FROM server_cache WHERE server_id=?`, s.ID)
+	var jobMisses map[string]int
 
 	pol := p.cfg.Polling
 	systemTicker := time.NewTicker(time.Duration(pol.SystemIntervalSeconds) * time.Second)
@@ -195,7 +195,8 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 		case <-storageTicker.C:
 			p.pollStorage(client, s.ID, s.Name)
 		case <-jobTicker.C:
-			p.checkJobs(client, s.ID)
+			p.recoverPendingFirmwareUpload(ctx, client, s.ID)
+			jobMisses = p.checkJobs(ctx, client, s.ID, jobMisses)
 		}
 	}
 }
@@ -261,11 +262,12 @@ func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID,
 	state.failures = 0
 
 	if state.hardware == nil {
-		client.ReadSystemHardware(sys)
+		if client.ReadSystemHardware(sys) {
+			state.hardware = sys
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		state.hardware = sys
 	} else {
 		sys.MemoryType = state.hardware.MemoryType
 		sys.MemorySpeedMHz = state.hardware.MemorySpeedMHz
@@ -282,10 +284,18 @@ func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID,
 	p.hub.Emit("server_status", serverID, map[string]string{"status": "online", "power_state": sys.PowerState})
 	p.hub.Emit("power_state", serverID, map[string]string{"state": sys.PowerState})
 
-	if sys.Status.Health == "Critical" && state.health != "Critical" {
+	if prevStatus == "offline" {
+		p.notif.ClearDedup(ctx, "server_offline", serverID)
+	}
+	switch sys.Status.Health {
+	case "Critical":
 		p.notif.SendAsync("health_critical", serverID,
 			fmt.Sprintf("[Dell iDRAC Manager] %s health: CRITICAL", name),
 			fmt.Sprintf("Server %q reports overall health = Critical.\n\nCheck the server's hardware sensors, drives, and power supplies via the dashboard or iDRAC web UI.", name))
+	case "OK":
+		if state.health != "OK" {
+			p.notif.ClearDedup(ctx, "health_critical", serverID)
+		}
 	}
 	if sys.Status.Health != "" {
 		state.health = sys.Status.Health
@@ -327,16 +337,22 @@ func (p *Pool) pollStorage(client *redfish.Client, serverID, name string) {
 
 // checkJobs polls iDRAC for the status of each locally-tracked job in
 // queued/running state, updates the DB, and broadcasts via WebSocket.
-func (p *Pool) checkJobs(client *redfish.Client, serverID string) {
+func (p *Pool) checkJobs(ctx context.Context, client *redfish.Client, serverID string, misses map[string]int) map[string]int {
 	var jobs []models.Job
-	p.db.Select(&jobs, `SELECT * FROM jobs WHERE server_id=? AND status IN ('queued','running') AND idrac_job_id IS NOT NULL`, serverID)
+	if err := p.db.SelectContext(ctx, &jobs, `SELECT * FROM jobs WHERE server_id=?
+		AND status IN ('queued','running') AND idrac_job_id IS NOT NULL`, serverID); err != nil {
+		return misses
+	}
 
+	nextMisses := make(map[string]int)
 	for _, job := range jobs {
-		if job.IDRACJobID == nil {
-			continue
-		}
 		iJob, err := client.GetJob(*job.IDRACJobID)
 		if errors.Is(err, redfish.ErrJobGone) {
+			const confirmationMisses = 3
+			nextMisses[job.ID] = misses[job.ID] + 1
+			if nextMisses[job.ID] < confirmationMisses {
+				continue
+			}
 			iJob = &redfish.IDRACJob{ID: *job.IDRACJobID, Name: string(job.Type), JobState: "Removed", Message: err.Error()}
 		} else if err != nil {
 			continue
@@ -356,7 +372,7 @@ func (p *Pool) checkJobs(client *redfish.Client, serverID string) {
 			status = models.JobStatusDone
 		}
 		result, _ := json.Marshal(iJob)
-		changed, err := p.finishTrackedJob(job, status, string(result))
+		changed, err := p.finishTrackedJob(ctx, job, status, string(result))
 		if err != nil {
 			log.Printf("finish tracked job[%s]: %v", job.ID, err)
 			continue
@@ -364,6 +380,7 @@ func (p *Pool) checkJobs(client *redfish.Client, serverID string) {
 		if !changed {
 			continue
 		}
+		delete(nextMisses, job.ID)
 		update["finished"] = true
 		p.hub.Emit("job_update", serverID, update)
 		if job.Type == models.JobTypeBiosConfig {
@@ -376,16 +393,17 @@ func (p *Pool) checkJobs(client *redfish.Client, serverID string) {
 					iJob.Name, serverID, iJob.Message, job.ID, iJob.ID))
 		}
 	}
+	return nextMisses
 }
 
-func (p *Pool) finishTrackedJob(job models.Job, status models.JobStatus, result string) (bool, error) {
-	tx, err := p.db.Beginx()
+func (p *Pool) finishTrackedJob(ctx context.Context, job models.Job, status models.JobStatus, result string) (bool, error) {
+	tx, err := p.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 
-	res, err := tx.Exec(`UPDATE jobs SET status=?, result=?, finished_at=?
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET status=?, result=?, finished_at=?
 		WHERE id=? AND status IN ('queued','running')`, status, result, time.Now(), job.ID)
 	if err != nil {
 		return false, err
@@ -394,7 +412,7 @@ func (p *Pool) finishTrackedJob(job models.Job, status models.JobStatus, result 
 		return false, err
 	}
 	if job.Type == models.JobTypeBiosConfig || job.Type == models.JobTypeFirmwareUpdate {
-		if err := database.InvalidateBIOS(tx, job.ServerID); err != nil {
+		if err := database.InvalidateBIOS(ctx, tx, job.ServerID); err != nil {
 			return false, err
 		}
 	}

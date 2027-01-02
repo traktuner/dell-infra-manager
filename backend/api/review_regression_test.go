@@ -216,8 +216,9 @@ func TestBiosCacheExpiresAndStageInvalidatesBothEntries(t *testing.T) {
 	defer idrac.Close()
 	db, router := testRouter(t, false, idrac.URL)
 	const bios = "/api/v1/servers/test/bios"
-	mustExec(t, db, `UPDATE server_cache SET bios_json='{}', bios_registry_json='{}',
-		bios_fetched_at=unixepoch()-7200, bios_registry_fetched_at=unixepoch()-7200`)
+	mustExec(t, db, `UPDATE server_cache SET bios_json='{}', bios_registry_json='{}'`)
+	mustExec(t, db, `INSERT INTO bios_cache_metadata (server_id, bios_fetched_at, bios_registry_fetched_at)
+		VALUES ('test', unixepoch()-7200, unixepoch()-7200)`)
 	for i := 0; i < 2; i++ {
 		for _, path := range []string{bios, bios + "/registry"} {
 			if got := request(t, router, http.MethodGet, path, nil).Code; got != 200 {

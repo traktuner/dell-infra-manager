@@ -9,7 +9,7 @@
 	 *   3. Bei Fehler (kein Enterprise, Redfish nicht erreichbar) → SSH/SOL.
 	 */
 	import { onMount, onDestroy } from 'svelte';
-	import { api } from '$lib/api';
+	import { api, type SSHHostKeyChange } from '$lib/api';
 
 	import { Terminal } from '@xterm/xterm';
 	import { FitAddon } from '@xterm/addon-fit';
@@ -27,6 +27,9 @@
 	let statusMsg = $state('');
 	let vncToken  = $state('');
 	let vncPort   = $state(5901);
+	let hostKeyChange = $state<SSHHostKeyChange | null>(null);
+	let hostKeyStatus = $state('');
+	let checkingHostKey = $state(false);
 
 	let vncContainer = $state<HTMLDivElement | null>(null);
 	let solContainer = $state<HTMLDivElement | null>(null);
@@ -60,6 +63,8 @@
 
 	// connect: idempotent — works for first open and reconnect equally.
 	async function connect() {
+		hostKeyChange = null;
+		hostKeyStatus = '';
 		teardownVNC();
 		teardownSOL();
 		mode = 'loading';
@@ -83,6 +88,39 @@
 		} catch (e) {
 			statusMsg = (e as Error).message;
 			startSOL();
+		}
+	}
+
+	async function inspectHostKey() {
+		if (!serverId) return;
+		checkingHostKey = true;
+		hostKeyChange = null;
+		hostKeyStatus = '';
+		try {
+			const change = await api.console.hostKey(serverId);
+			if (change.old_fingerprint === change.new_fingerprint) {
+				hostKeyStatus = 'The saved and current SSH host keys match.';
+				return;
+			}
+			hostKeyChange = change;
+		} catch (e) {
+			hostKeyStatus = (e as Error).message;
+		} finally {
+			checkingHostKey = false;
+		}
+	}
+
+	async function forgetHostKey() {
+		if (!serverId || !hostKeyChange) return;
+		checkingHostKey = true;
+		try {
+			await api.console.forgetHostKey(serverId, hostKeyChange);
+			await connect();
+		} catch (e) {
+			hostKeyStatus = (e as Error).message;
+			hostKeyChange = null;
+		} finally {
+			checkingHostKey = false;
 		}
 	}
 
@@ -180,17 +218,30 @@
 		resizeObserver.observe(solContainer);
 
 		const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-		solWS = new WebSocket(`${proto}//${location.host}/api/v1/servers/${serverId}/console`);
-		solWS.binaryType = 'arraybuffer';
+		const ws = new WebSocket(`${proto}//${location.host}/api/v1/servers/${serverId}/console`);
+		solWS = ws;
+		ws.binaryType = 'arraybuffer';
 
-		solWS.onopen = () => { connState = 'connected'; sendSOLResize(); };
-		solWS.onmessage = (e) => {
-			if (!term) return;
+		ws.onopen = () => {
+			if (solWS !== ws) return;
+			connState = 'connected';
+			sendSOLResize();
+		};
+		ws.onmessage = (e) => {
+			if (solWS !== ws || !term) return;
 			if (e.data instanceof ArrayBuffer) term.write(new Uint8Array(e.data));
 			else term.write(e.data as string);
 		};
-		solWS.onclose = (e) => { connState = 'disconnected'; statusMsg = e.reason || ''; };
-		solWS.onerror = ()  => { connState = 'error'; statusMsg = 'WebSocket error'; };
+		ws.onclose = (e) => {
+			if (solWS !== ws) return;
+			connState = 'disconnected';
+			statusMsg = e.reason || '';
+		};
+		ws.onerror = () => {
+			if (solWS !== ws) return;
+			connState = 'error';
+			statusMsg = 'WebSocket error';
+		};
 	}
 
 	function sendSOLResize() {
@@ -260,12 +311,43 @@
 					Tipp: <kbd class="px-1 py-0.5 bg-zinc-800 rounded text-zinc-400">console com2</kbd> für Serial-over-LAN
 				</span>
 			{/if}
+			{#if mode === 'sol' && (connState === 'disconnected' || connState === 'error')}
+				<button
+					onclick={inspectHostKey}
+					disabled={checkingHostKey}
+					class="min-h-11 rounded bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700 disabled:opacity-50 sm:min-h-0"
+				>Check SSH host key</button>
+			{/if}
 			<button
+				disabled={checkingHostKey}
 				onclick={connect}
 				class="min-h-11 rounded bg-zinc-800 px-2 py-1 text-xs text-zinc-400 transition-colors hover:bg-zinc-700 hover:text-zinc-200 sm:min-h-0"
 			>Reconnect</button>
 		</div>
 	</div>
+
+	{#if hostKeyStatus}
+		<p role="status" class="border-b border-zinc-800 px-4 py-2 text-sm text-zinc-300">{hostKeyStatus}</p>
+	{/if}
+	{#if hostKeyChange}
+		<section aria-label="SSH host key verification" class="space-y-2 border-b border-zinc-800 px-4 py-3 text-sm text-zinc-300">
+			<p>Verify the new fingerprint directly on your iDRAC before replacing the saved key.</p>
+			<dl>
+				<dt>Saved fingerprint</dt>
+				<dd class="break-all font-mono">{hostKeyChange.old_fingerprint}</dd>
+				<dt class="mt-1">Current iDRAC fingerprint</dt>
+				<dd class="break-all font-mono">{hostKeyChange.new_fingerprint}</dd>
+			</dl>
+			<div class="flex flex-wrap gap-2">
+				<button onclick={forgetHostKey} disabled={checkingHostKey}
+					class="min-h-11 rounded bg-amber-900 px-3 text-amber-100 hover:bg-amber-800 disabled:opacity-50"
+				>Forget old key and trust verified key</button>
+				<button onclick={() => (hostKeyChange = null)} disabled={checkingHostKey}
+					class="min-h-11 rounded bg-zinc-800 px-3 hover:bg-zinc-700 disabled:opacity-50"
+				>Cancel</button>
+			</div>
+		</section>
+	{/if}
 
 	<!-- VNC canvas -->
 	{#if mode === 'vnc'}

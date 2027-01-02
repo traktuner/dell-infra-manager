@@ -3,14 +3,16 @@ package redfish
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 )
 
 type FirmwareCollection struct {
@@ -125,6 +127,10 @@ type UpdateParams struct {
 	RedfishOperationApplyTime string   `json:"@Redfish.OperationApplyTime"`
 }
 
+// ErrFirmwareUploadUnknown means the request may have staged the update even
+// though there is no usable iDRAC job reference.
+var ErrFirmwareUploadUnknown = errors.New("firmware upload outcome unknown")
+
 // UploadFirmware uploads a DUP file and returns the iDRAC job ID from the
 // Location header. It streams the package and still sends Content-Length,
 // which avoids holding a second full firmware image in a small LXC appliance.
@@ -170,10 +176,19 @@ func (c *Client) UploadFirmware(filename string, fileData io.Reader, fileSize in
 	body := io.MultiReader(&prefix, fileData, strings.NewReader(suffix))
 	contentLength := int64(prefix.Len()) + fileSize + int64(len(suffix))
 
-	resp, err := c.postWithLengthAndTimeout(
-		"/UpdateService/MultipartUpload", body, contentType, contentLength, 30*time.Minute,
-	)
+	var sent atomic.Bool
+	ctx := httptrace.WithClientTrace(c.requestContext(), &httptrace.ClientTrace{
+		WroteHeaders: func() { sent.Store(true) },
+	})
+	req, err := c.newPOST(ctx, "/UpdateService/MultipartUpload", body, contentType, contentLength)
 	if err != nil {
+		return "", err
+	}
+	resp, err := c.uploadClient.Do(req)
+	if err != nil {
+		if sent.Load() {
+			return "", fmt.Errorf("%w: %w", ErrFirmwareUploadUnknown, err)
+		}
 		return "", err
 	}
 	defer resp.Body.Close()
@@ -185,7 +200,7 @@ func (c *Client) UploadFirmware(filename string, fileData io.Reader, fileSize in
 
 	location := resp.Header.Get("Location")
 	if location == "" {
-		return "", fmt.Errorf("no Location header in firmware upload response")
+		return "", fmt.Errorf("%w: no Location header in firmware upload response", ErrFirmwareUploadUnknown)
 	}
 	// Extract job ID from e.g. /redfish/v1/TaskService/Tasks/JID_xxx
 	return location, nil
