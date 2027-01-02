@@ -562,6 +562,60 @@ func TestOIDCExpiredLogout(t *testing.T) {
 	}
 }
 
+// hookTransport runs a hook before the code exchange reaches the provider.
+type hookTransport struct {
+	base http.RoundTripper
+	hook func()
+}
+
+func (h *hookTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if h.hook != nil && strings.HasSuffix(r.URL.Path, "/token") {
+		hook := h.hook
+		h.hook = nil
+		hook()
+	}
+	return h.base.RoundTrip(r)
+}
+
+func TestOIDCLogoutCancelsRunningCallback(t *testing.T) {
+	f := newFixture(t)
+	for _, during := range []bool{true, false} {
+		flow, path := f.begin(t)
+		logout := func() {
+			if f.do("POST", "/api/auth/logout", flow, appOrigin).Code != 303 {
+				t.Fatal("logout refused")
+			}
+		}
+		base := f.auth.client.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		hook := &hookTransport{base: base}
+		if during {
+			hook.hook = logout
+		}
+		f.auth.client.Transport = hook
+		rec := f.do("GET", path, flow, "")
+		f.auth.client.Transport = base
+		if !during {
+			logout() // the browser has not received the callback response yet
+		}
+		for _, cookie := range rec.Result().Cookies() {
+			if cookie.Name == sessionCookie && cookie.Value != "" &&
+				f.do("GET", "/api/v1/me", cookie.Name+"="+cookie.Value, "").Code != 401 {
+				t.Fatalf("session survived logout (during=%v)", during)
+			}
+		}
+		f.auth.mu.Lock()
+		left := len(f.auth.sessions)
+		f.auth.mu.Unlock()
+		if left != 0 {
+			t.Fatalf("%d sessions left (during=%v)", left, during)
+		}
+	}
+	f.login(t)
+}
+
 func TestOIDCAbandonedStarts(t *testing.T) {
 	old := gin.DefaultWriter
 	gin.DefaultWriter = io.Discard

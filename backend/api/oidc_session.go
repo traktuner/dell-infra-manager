@@ -73,19 +73,26 @@ type oidcSession struct {
 	idle, expires, next time.Time
 }
 
-func (a *oidcAuth) createSession(c *gin.Context, s *oidcSession) bool {
+func (a *oidcAuth) createSession(c *gin.Context, s *oidcSession, state string) bool {
 	id := rand.Text() + rand.Text()
 	key := sha256.Sum256([]byte(id))
 	now := time.Now()
 	s.idle, s.expires = now.Add(idleLifetime), now.Add(maxLifetime)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	run := a.runs[state]
+	if run != nil && run.cancelled {
+		return false
+	}
 	a.removeLocked(cookieKey(c, sessionCookie))
 	if len(a.sessions) >= 1000 {
 		return false
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	a.sessions[key] = s
+	if run != nil {
+		run.session = key
+	}
 	s.timer = time.AfterFunc(idleLifetime, func() { a.expire(key) })
 	setAuthCookie(c, sessionCookie, id, int(maxLifetime.Seconds()))
 	// Remember this browser even after the absolute session cookie expires.
@@ -265,6 +272,7 @@ func (a *oidcAuth) logout(c *gin.Context) {
 	}
 	if flow, ok := a.openFlow(c.Request); ok {
 		a.consume(flow)
+		a.cancelCallback(flow.State)
 	}
 	// Other tabs may discover the closed session before Keycloak has
 	// finished logout. Prevent them from silently signing back in.
