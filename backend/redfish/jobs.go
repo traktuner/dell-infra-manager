@@ -32,9 +32,9 @@ type jobsCollection struct {
 	NextLink string     `json:"Members@odata.nextLink"`
 }
 
-// GetJobs shows the same complete queue used for upload and deletion checks.
+// GetJobs may follow continuations for display only.
 func (c *Client) GetJobs() ([]IDRACJob, error) {
-	jobs, err := c.GetCompleteJobQueue()
+	jobs, err := c.readJobQueue(false)
 	if err != nil {
 		return nil, err
 	}
@@ -42,9 +42,13 @@ func (c *Client) GetJobs() ([]IDRACJob, error) {
 	return jobs, nil
 }
 
-// GetCompleteJobQueue fails closed on partial, unexpanded or inconsistent pages.
-// Only follow continuations for this manager's own Jobs collection.
+// GetCompleteJobQueue requires a single counted snapshot for mutations.
+// Page offsets can shift while the total count stays unchanged.
 func (c *Client) GetCompleteJobQueue() ([]IDRACJob, error) {
+	return c.readJobQueue(true)
+}
+
+func (c *Client) readJobQueue(requireSnapshot bool) ([]IDRACJob, error) {
 	const collection = "/Managers/iDRAC.Embedded.1/Jobs"
 	base, err := url.Parse(c.baseURL + collection)
 	if err != nil {
@@ -71,6 +75,9 @@ func (c *Client) GetCompleteJobQueue() ([]IDRACJob, error) {
 		if err := client.get(page, &col); err != nil {
 			return nil, err
 		}
+		if requireSnapshot && (col.Count == nil || col.NextLink != "") {
+			return nil, errors.New("cannot verify the iDRAC job queue in a single counted response")
+		}
 		if col.Members == nil {
 			return nil, errors.New("missing iDRAC job list")
 		}
@@ -81,7 +88,7 @@ func (c *Client) GetCompleteJobQueue() ([]IDRACJob, error) {
 			count = col.Count
 		}
 		for _, job := range col.Members {
-			if strings.TrimSpace(job.ID) == "" || ids[job.ID] {
+			if job.ID == "" || strings.TrimSpace(job.ID) != job.ID || ids[job.ID] {
 				return nil, errors.New("missing or duplicate iDRAC job ID")
 			}
 			ids[job.ID] = true
@@ -138,6 +145,24 @@ func (c *Client) GetJob(location string) (*IDRACJob, error) {
 	return &j, nil
 }
 
+// ConfirmJobAbsent requires more than a 404 from an individual job URL.
+func (c *Client) ConfirmJobAbsent(location string) error {
+	path, err := jobPathFromLocation(location)
+	if err != nil {
+		return err
+	}
+	jobs, err := c.GetCompleteJobQueue()
+	if err != nil {
+		return fmt.Errorf("cannot confirm job removal: %w", err)
+	}
+	for _, job := range jobs {
+		if path == jobPath+url.PathEscape(job.ID) {
+			return errors.New("iDRAC still lists this job")
+		}
+	}
+	return nil
+}
+
 func (c *Client) DeleteJob(location string, terminal bool) error {
 	path, err := jobPathFromLocation(location)
 	if err != nil {
@@ -158,16 +183,7 @@ func (c *Client) DeleteJob(location string, terminal bool) error {
 		if terminal {
 			return nil
 		}
-		jobs, err := c.GetCompleteJobQueue()
-		if err != nil {
-			return fmt.Errorf("cannot confirm job removal: %w", err)
-		}
-		for _, job := range jobs {
-			if path == jobPath+url.PathEscape(job.ID) {
-				return errors.New("iDRAC still lists this job")
-			}
-		}
-		return nil
+		return c.ConfirmJobAbsent(location)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(resp.Body)

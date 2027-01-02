@@ -34,6 +34,8 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 	for _, query := range []string{
 		`INSERT INTO servers (id, name, hostname, username, password) VALUES ('old','fixture','fixture.invalid','fixture','fixture')`,
 		`INSERT INTO server_cache (server_id, status, bios_json) VALUES ('old','online','{"fixture":true}')`,
+		`UPDATE server_cache SET system_json='{"Status":{"Health":"Critical"}}' WHERE server_id='old'`,
+		`INSERT INTO notification_dedup VALUES ('old','server_offline',CURRENT_TIMESTAMP),('old','health_critical',CURRENT_TIMESTAMP)`,
 		`INSERT INTO jobs (id, server_id, type, status, idrac_job_id) VALUES ('job','old','firmware_update','running','JID_staged')`,
 	} {
 		if _, err := legacy.Exec(query); err != nil {
@@ -49,6 +51,10 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer db.Close()
+	var preserved []string
+	if err := db.Select(&preserved, "SELECT event FROM notification_dedup"); err != nil || !reflect.DeepEqual(preserved, []string{"health_critical"}) {
+		t.Fatalf("migration must release the recovered outage and retain the current critical alert: %v, %v", preserved, err)
+	}
 	var tlsVerify bool
 	if err := db.Get(&tlsVerify, `SELECT tls_verify FROM servers WHERE id='old'`); err != nil || tlsVerify {
 		t.Fatalf("legacy TLS setting changed: verify=%v, %v", tlsVerify, err)

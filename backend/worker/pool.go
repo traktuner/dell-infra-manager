@@ -16,6 +16,7 @@ import (
 	"github.com/dell-infra-manager/backend/database"
 	"github.com/dell-infra-manager/backend/models"
 	"github.com/dell-infra-manager/backend/redfish"
+	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -30,7 +31,7 @@ type notificationSender interface {
 	LoadSettings() (*models.NotificationSettings, error)
 	Send(event, serverID, subject, body string)
 	SendAsync(event, serverID, subject, body string)
-	ClearDedup(ctx context.Context, event, serverID string)
+	ClearDedup(ctx context.Context, event, serverID, resetID string)
 }
 
 func New(db *sqlx.DB, hub *api.Hub, cfg *config.Config, n notificationSender) *Pool {
@@ -195,7 +196,7 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 		case <-storageTicker.C:
 			p.pollStorage(client, s.ID, s.Name)
 		case <-jobTicker.C:
-			p.recoverPendingFirmwareUpload(ctx, client, s.ID)
+			p.recoverPendingFirmwareUpload(ctx, s.ID)
 			jobMisses = p.checkJobs(ctx, client, s.ID, jobMisses)
 		}
 	}
@@ -286,32 +287,66 @@ func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID,
 		sys.CoresPerCPU = state.hardware.CoresPerCPU
 		sys.ThreadsPerCPU = state.hardware.ThreadsPerCPU
 	}
-	data, _ := json.Marshal(sys)
-	if _, err := p.db.ExecContext(ctx, `INSERT INTO server_cache (server_id, system_json, last_seen, status)
-		VALUES (?, ?, ?, 'online') ON CONFLICT(server_id) DO UPDATE
-		SET system_json=excluded.system_json, last_seen=excluded.last_seen, status='online'`, serverID, string(data), time.Now()); err != nil {
+	var recovered []string
+	if prevStatus == "offline" {
+		recovered = append(recovered, "server_offline")
+	}
+	if (sys.Status.Health == "OK" || sys.Status.Health == "Warning") && state.health != sys.Status.Health {
+		recovered = append(recovered, "health_critical")
+	}
+	if err := p.cacheOnline(ctx, serverID, sys, recovered); err != nil {
 		log.Printf("poller[%s] cache system state: %v", name, err)
 		return
 	}
 	p.hub.Emit("server_status", serverID, map[string]string{"status": "online", "power_state": sys.PowerState})
 	p.hub.Emit("power_state", serverID, map[string]string{"state": sys.PowerState})
 
-	if prevStatus == "offline" {
-		p.notif.ClearDedup(ctx, "server_offline", serverID)
-	}
-	switch sys.Status.Health {
-	case "Critical":
+	if sys.Status.Health == "Critical" {
 		p.notif.SendAsync("health_critical", serverID,
 			fmt.Sprintf("[Dell iDRAC Manager] %s health: CRITICAL", name),
 			fmt.Sprintf("Server %q reports overall health = Critical.\n\nCheck the server's hardware sensors, drives, and power supplies via the dashboard or iDRAC web UI.", name))
-	case "OK", "Warning":
-		if state.health != sys.Status.Health {
-			p.notif.ClearDedup(ctx, "health_critical", serverID)
-		}
 	}
 	if sys.Status.Health != "" {
 		state.health = sys.Status.Health
 	}
+}
+
+// Save recovery and its pending alert resets together. SMTP stays outside
+// the transaction and in queue order, including sends already in flight.
+func (p *Pool) cacheOnline(ctx context.Context, serverID string, sys *redfish.SystemInfo, recovered []string) error {
+	data, err := json.Marshal(sys)
+	if err != nil {
+		return err
+	}
+	const query = `INSERT INTO server_cache (server_id, system_json, last_seen, status)
+		VALUES (?, ?, ?, 'online') ON CONFLICT(server_id) DO UPDATE
+		SET system_json=excluded.system_json, last_seen=excluded.last_seen, status='online'`
+	if len(recovered) == 0 {
+		_, err := p.db.ExecContext(ctx, query, serverID, string(data), time.Now())
+		return err
+	}
+	tx, err := p.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, query, serverID, string(data), time.Now()); err != nil {
+		return err
+	}
+	resetID := uuid.NewString()
+	for _, event := range recovered {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_resets(server_id,event,reset_id) VALUES (?,?,?)
+			ON CONFLICT(server_id,event) DO UPDATE SET reset_id=excluded.reset_id`, serverID, event, resetID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, event := range recovered {
+		p.notif.ClearDedup(ctx, event, serverID, resetID)
+	}
+	return nil
 }
 
 func (p *Pool) previousStatus(serverID string) (string, error) {
@@ -362,7 +397,7 @@ func (p *Pool) checkJobs(ctx context.Context, client *redfish.Client, serverID s
 		if errors.Is(err, redfish.ErrJobGone) {
 			const confirmationMisses = 3
 			nextMisses[job.ID] = misses[job.ID] + 1
-			if nextMisses[job.ID] < confirmationMisses {
+			if nextMisses[job.ID] < confirmationMisses || client.ConfirmJobAbsent(*job.IDRACJobID) != nil {
 				continue
 			}
 			iJob = &redfish.IDRACJob{ID: *job.IDRACJobID, Name: string(job.Type), JobState: "Removed", Message: err.Error()}

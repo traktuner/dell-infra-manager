@@ -41,13 +41,10 @@ func (h *ServerHandler) Get(c *gin.Context) {
 }
 
 func (h *ServerHandler) Create(c *gin.Context) {
-	var req models.AddServerRequest
+	req := models.AddServerRequest{Port: 443}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	if req.Port == 0 {
-		req.Port = 443
 	}
 	if req.Tags == "" {
 		req.Tags = "[]"
@@ -170,13 +167,10 @@ func (h *ServerHandler) TestConnection(c *gin.Context) {
 // TestCredentials accepts credentials in the request body and tests them
 // without persisting anything to the database.
 func (h *ServerHandler) TestCredentials(c *gin.Context) {
-	var req models.AddServerRequest
+	req := models.AddServerRequest{Port: 443}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	if req.Port == 0 {
-		req.Port = 443
 	}
 	client := redfish.NewClient(req.Hostname, req.Port, req.Username, req.Password, req.TLSVerify)
 	if err := client.Ping(); err != nil {

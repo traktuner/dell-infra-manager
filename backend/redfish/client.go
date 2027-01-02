@@ -112,12 +112,20 @@ func (c *Client) get(path string, out interface{}) error {
 	if resp.StatusCode == http.StatusUnauthorized {
 		return fmt.Errorf("unauthorized: invalid credentials")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
 		body, _ := io.ReadAll(resp.Body)
 		return &statusError{code: resp.StatusCode, path: path, body: string(body)}
 	}
 
-	return json.NewDecoder(resp.Body).Decode(out)
+	decoder := json.NewDecoder(resp.Body)
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	// A valid JSON prefix alone does not prove that the transfer completed.
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("incomplete or trailing Redfish response for %s", path)
+	}
+	return nil
 }
 
 func (c *Client) post(path string, body io.Reader, contentType string) (*http.Response, error) {

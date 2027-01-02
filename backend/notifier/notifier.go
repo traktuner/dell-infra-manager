@@ -37,7 +37,7 @@ const smtpTimeout = 15 * time.Second
 
 type notification struct {
 	event, serverID, subject, body string
-	clear                          bool
+	resetID                        string
 }
 
 type Notifier struct {
@@ -58,8 +58,8 @@ func (n *Notifier) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if msg.clear {
-				if _, err := n.db.ExecContext(ctx, `DELETE FROM notification_dedup WHERE server_id=? AND event=?`, msg.serverID, msg.event); err != nil {
+			if msg.resetID != "" {
+				if err := n.clearDedup(ctx, msg); err != nil {
 					log.Printf("notifier: clear %s cooldown: %v", msg.event, err)
 				}
 				continue
@@ -80,11 +80,27 @@ func (n *Notifier) SendAsync(event, serverID, subject, body string) {
 
 // ClearDedup clears a server event's cooldown in the same order as queued
 // emails, so an earlier in-flight send cannot restore the cleared cooldown.
-func (n *Notifier) ClearDedup(ctx context.Context, event, serverID string) {
+func (n *Notifier) ClearDedup(ctx context.Context, event, serverID, resetID string) {
 	select {
-	case n.pending <- notification{event: event, serverID: serverID, clear: true}:
+	case n.pending <- notification{event: event, serverID: serverID, resetID: resetID}:
 	case <-ctx.Done():
 	}
+}
+
+func (n *Notifier) clearDedup(ctx context.Context, msg notification) error {
+	tx, err := n.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_dedup WHERE server_id=? AND event=?`, msg.serverID, msg.event); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_resets WHERE server_id=? AND event=? AND reset_id=?`,
+		msg.serverID, msg.event, msg.resetID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LoadSettings returns the current SMTP configuration. Always non-nil thanks
@@ -330,5 +346,8 @@ func (n *Notifier) smtpSendInner(ctx context.Context, s *models.NotificationSett
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// DATA's final 250 transfers responsibility to the relay. A missing
+	// QUIT reply cannot undo acceptance and must not cause another send.
+	_ = c.Quit()
+	return nil
 }

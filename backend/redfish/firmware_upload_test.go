@@ -119,3 +119,15 @@ func TestFirmwareUploadHasSeparateResponseHeaderTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestFirmwareUploadWithoutReliableConfirmationIsUnknown(t *testing.T) {
+	for _, code := range []int{502, 503, 504, 500, 408, 206, 307} {
+		client := &Client{baseURL: "https://fixture.invalid", uploadClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+		})}}
+		if _, err := client.UploadFirmware("firmware.exe", strings.NewReader("pkg"), 3, "OnReset"); !errors.Is(err, ErrFirmwareUploadUnknown) {
+			t.Errorf("status %d: %v", code, err)
+		}
+	}
+}

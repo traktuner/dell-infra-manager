@@ -85,16 +85,21 @@ SSH host keys. For a legitimate change, use this manual recovery procedure.
 
 ## Firmware uploads
 
-Before uploading, the manager reads every page of the iDRAC job queue. If
-that fails, the job fails locally without uploading. A lost response or a
-restart during upload can leave the outcome unknown. The manager pauses
-further uploads for that server and sends one alert if job alerts are enabled.
-For five minutes from upload start it can link a single matching new iDRAC
-job. After that, automatic matching stops. It never retries the upload.
+Before uploading, the manager checks for unresolved local uploads and asks
+iDRAC for the job queue. All jobs must fit in one complete, counted response
+and have reached a terminal state. A pending job can refer to the same
+package under a different name. The manager stops the upload and reports
+the job to check. The Jobs view can still display multiple pages, but those
+pages cannot confirm that a job disappeared.
+
+A lost response, gateway error or restart during upload can leave the outcome
+unknown. The manager pauses uploads for that server and sends one alert if
+job alerts are enabled. It only tracks a job returned directly by the upload.
+It never infers ownership from the queue or automatically retries the upload.
 
 Inspect the iDRAC queue and confirm that it is safe to resume uploads.
 In **Jobs**, choose **Dismiss locally** and confirm. This marks the local
-record as failed and allows queued uploads to start. Dismissal does not
+record as failed. Each queued upload must still pass the checks above. Dismissal does not
 contact iDRAC, clear its queue or cancel any remote update. The API requires
 `POST /api/v1/servers/{id}/jobs/{jid}/dismiss` with
 `{"confirm_local_only":true}`. A job already linked to iDRAC cannot be dismissed.

@@ -195,12 +195,17 @@ func (c *Client) UploadFirmware(filename string, fileData io.Reader, fileSize in
 
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("upload failed (%d): %s", resp.StatusCode, string(b))
+		// Only a definitive client rejection is safe to release. A proxy
+		// timeout or server error can follow successful staging.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+			return "", fmt.Errorf("upload rejected (%d): %s", resp.StatusCode, string(b))
+		}
+		return "", fmt.Errorf("%w: upload returned HTTP %d", ErrFirmwareUploadUnknown, resp.StatusCode)
 	}
 
 	location := resp.Header.Get("Location")
-	if location == "" {
-		return "", fmt.Errorf("%w: no Location header in firmware upload response", ErrFirmwareUploadUnknown)
+	if _, err := jobPathFromLocation(location); err != nil || len(resp.Header.Values("Location")) != 1 {
+		return "", fmt.Errorf("%w: missing or invalid firmware job location", ErrFirmwareUploadUnknown)
 	}
 	// Extract job ID from e.g. /redfish/v1/TaskService/Tasks/JID_xxx
 	return location, nil

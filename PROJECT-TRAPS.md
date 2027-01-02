@@ -42,6 +42,13 @@
 - **Keep the legacy column shape of `server_cache` during migrations.** Released binaries
   map `SELECT *` into a fixed Go struct after an appliance rollback. Add cache metadata in
   a separate table, as in `backend/database/migrations/006_bios_console.sql`.
+- **Never use paginated queue membership or component names as proof of job identity or absence.**
+  Page offsets can shift at the same count. A gateway error can hide successful staging.
+  Require a single counted snapshot for absence and a direct upload reference for tracking in
+  `backend/redfish/jobs.go` and `backend/worker/firmware_job.go`.
+- **Persist alert resets with recovery and treat the final DATA reply as delivery.**
+  A restart can discard a queued reset and suppress the next incident. A lost QUIT reply after
+  DATA acceptance can duplicate mail. See `backend/worker/pool.go` and `backend/notifier/notifier.go`.
 
 ## Working style here
 

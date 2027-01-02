@@ -33,6 +33,13 @@ func Open(path string) (*sqlx.DB, error) {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 
+	// No old SMTP sends are in flight at startup. Finish any queued
+	// recovery resets before polling can announce another incident.
+	if err := replayNotificationResets(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("restore notification resets: %w", err)
+	}
+
 	// One-time cleanup of any orphans left over from before the fk fix.
 	if _, err := db.Exec(`DELETE FROM server_cache WHERE server_id NOT IN (SELECT id FROM servers)`); err != nil {
 		log.Printf("orphan cleanup: %v", err)
@@ -86,4 +93,20 @@ func migrate(db *sqlx.DB) error {
 		log.Printf("migration applied: %s", name)
 	}
 	return nil
+}
+
+func replayNotificationResets(db *sqlx.DB) error {
+	tx, err := db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM notification_dedup WHERE (server_id,event) IN
+		(SELECT server_id,event FROM notification_resets)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM notification_resets"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

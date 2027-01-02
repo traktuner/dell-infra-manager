@@ -30,7 +30,7 @@ type ServerSummary struct {
 type AddServerRequest struct {
 	Name      string `json:"name"       binding:"required"`
 	Hostname  string `json:"hostname"   binding:"required"`
-	Port      int    `json:"port"`
+	Port      int    `json:"port" binding:"min=1,max=65535"`
 	Username  string `json:"username"   binding:"required"`
 	Password  string `json:"password"   binding:"required"`
 	TLSVerify bool   `json:"tls_verify"`
@@ -41,7 +41,7 @@ type AddServerRequest struct {
 type UpdateServerRequest struct {
 	Name      *string `json:"name"`
 	Hostname  *string `json:"hostname"`
-	Port      *int    `json:"port"`
+	Port      *int    `json:"port" binding:"omitempty,min=1,max=65535"`
 	Username  *string `json:"username"`
 	Password  *string `json:"password"`
 	TLSVerify *bool   `json:"tls_verify"`

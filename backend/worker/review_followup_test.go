@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dell-infra-manager/backend/api"
+	"github.com/dell-infra-manager/backend/database"
 	"github.com/dell-infra-manager/backend/models"
 	"github.com/dell-infra-manager/backend/notifier"
 	"github.com/dell-infra-manager/backend/redfish"
@@ -52,9 +53,31 @@ func TestRealNotifierRetriesCriticalSMTPFailureAndResetsOnOK(t *testing.T) {
 	}
 }
 
+func TestAcceptedMailWithoutQuitReplyIsNotRetried(t *testing.T) {
+	pool, sent := smtpPoolWithQuit(t, false, false)
+	client, health := alertRedfish(t)
+	health.Store("Critical")
+	var state systemPollState
+	for range 2 {
+		pool.pollSystem(t.Context(), client, "test", "fixture", &state)
+	}
+	if got := flushAlerts(t, pool, sent); got != "CRITICAL" {
+		t.Fatalf("DATA accepted, deliveries %q", got)
+	}
+}
+
 func smtpPool(t *testing.T, failFirst bool) (*Pool, <-chan string) {
+	return smtpPoolWithQuit(t, failFirst, true)
+}
+
+func smtpPoolWithQuit(t *testing.T, failFirst, quitReply bool) (*Pool, <-chan string) {
 	t.Helper()
 	pool, _ := newTestPool(t)
+	return pool, startTestSMTP(t, pool, failFirst, quitReply)
+}
+
+func startTestSMTP(t *testing.T, pool *Pool, failFirst, quitReply bool) <-chan string {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +107,7 @@ func smtpPool(t *testing.T, failFirst bool) (*Pool, <-chan string) {
 			if err != nil {
 				return
 			}
-			subject := acceptTestMail(conn, failFirst)
+			subject := acceptTestMail(conn, failFirst, quitReply)
 			failFirst = false
 			if subject != "" {
 				select {
@@ -100,10 +123,10 @@ func smtpPool(t *testing.T, failFirst bool) (*Pool, <-chan string) {
 		<-notifierDone
 		<-relayDone
 	})
-	return pool, sent
+	return sent
 }
 
-func acceptTestMail(conn net.Conn, reject bool) string {
+func acceptTestMail(conn net.Conn, reject, quitReply bool) string {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	peer := textproto.NewConn(conn)
@@ -136,7 +159,9 @@ func acceptTestMail(conn net.Conn, reject bool) string {
 				}
 			}
 		case "QUIT":
-			_ = peer.PrintfLine("221 bye")
+			if quitReply {
+				_ = peer.PrintfLine("221 bye")
+			}
 			return subject
 		default:
 			return ""
@@ -146,7 +171,7 @@ func acceptTestMail(conn net.Conn, reject bool) string {
 
 func flushAlerts(t *testing.T, pool *Pool, sent <-chan string) string {
 	t.Helper()
-	pool.notif.ClearDedup(t.Context(), "job_failed", "barrier")
+	pool.notif.ClearDedup(t.Context(), "job_failed", "barrier", "test")
 	pool.notif.SendAsync("job_failed", "barrier", "barrier", "barrier")
 	var alerts []string
 	timeout := time.NewTimer(4 * time.Second)
@@ -250,8 +275,8 @@ func alertRedfish(t *testing.T) (*redfish.Client, *atomic.Value) {
 	return client, &health
 }
 
-func TestFirmwareUploadRecoveryReconcilesLostResponseAndShutdown(t *testing.T) {
-	for _, scenario := range []string{"lost-response", "delayed-job", "shutdown"} {
+func TestFirmwareUploadTracksOnlyDirectConfirmation(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "lost-response", "delayed-job", "shutdown", "502"} {
 		t.Run(scenario, func(t *testing.T) {
 			pool, alerts := newTestPool(t)
 			ctx, stop := context.WithCancel(t.Context())
@@ -272,15 +297,24 @@ func TestFirmwareUploadRecoveryReconcilesLostResponseAndShutdown(t *testing.T) {
 						_, _ = io.WriteString(w, `{"Members":[
 							{"Id":"JID_older","Name":"Firmware Update: BIOS","JobType":"FirmwareUpdate"},
 							{"Id":"JID_other","Name":"Reboot","JobType":"Reboot"},
-							{"Id":"JID_uploaded","Name":"Firmware Update: BIOS","JobType":"FirmwareUpdate"}
-						]}`)
+							{"Id":"JID_uploaded","Name":"Firmware Update: BIOS","JobType":"FirmwareUpdate","Version":"other","JobState":"Scheduled"}
+						],"Members@odata.count":3}`)
 						return
 					}
-					_, _ = io.WriteString(w, `{"Members":[{"Id":"JID_older","Name":"Firmware Update: BIOS","JobType":"FirmwareUpdate"}]}`)
+					_, _ = io.WriteString(w, `{"Members":[{"Id":"JID_older","Name":"Firmware Update: BIOS","JobType":"FirmwareUpdate","JobState":"Completed"}],"Members@odata.count":1}`)
 				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/MultipartUpload"):
 					uploads.Add(1)
 					if _, err := io.Copy(io.Discard, r.Body); err != nil {
 						t.Error(err)
+					}
+					if scenario == "confirmed" {
+						w.Header().Set("Location", "/redfish/v1/TaskService/Tasks/JID_direct")
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					if scenario == "502" {
+						w.WriteHeader(http.StatusBadGateway)
+						return
 					}
 					if scenario == "lost-response" {
 						newVisible.Store(true)
@@ -312,9 +346,14 @@ func TestFirmwareUploadRecoveryReconcilesLostResponseAndShutdown(t *testing.T) {
 				}
 			}
 			switch scenario {
-			case "lost-response":
-				check("JID_uploaded", "")
-			case "delayed-job":
+			case "confirmed":
+				check("/redfish/v1/TaskService/Tasks/JID_direct", "")
+				var journals int
+				if err := pool.db.Get(&journals, "SELECT COUNT(*) FROM firmware_uploads"); err != nil || journals != 0 || len(alerts.events) != 0 || uploads.Load() != 1 {
+					t.Fatalf("journals=%d alerts=%v uploads=%d err=%v", journals, alerts.events, uploads.Load(), err)
+				}
+				return
+			case "lost-response", "delayed-job", "502":
 				check("", uncertainFirmwareUpload)
 			case "shutdown":
 				check("", "")
@@ -325,33 +364,16 @@ func TestFirmwareUploadRecoveryReconcilesLostResponseAndShutdown(t *testing.T) {
 				check("", uncertainFirmwareUpload)
 			}
 			newVisible.Store(true)
-			pool.recoverPendingFirmwareUpload(t.Context(), client, "test")
-			check("JID_uploaded", "")
-			wantAlerts := 0
-			if scenario != "lost-response" {
-				wantAlerts = 1
-			}
-			if uploads.Load() != 1 || len(alerts.events) != wantAlerts {
-				t.Fatalf("expected one upload and %d uncertainty alerts; got %d and %v", wantAlerts, uploads.Load(), alerts.events)
+			pool.recoverPendingFirmwareUpload(t.Context(), "test")
+			check("", uncertainFirmwareUpload)
+			if lists.Load() != 1 || uploads.Load() != 1 || len(alerts.events) != 1 {
+				t.Fatalf("lists=%d uploads=%d alerts=%v", lists.Load(), uploads.Load(), alerts.events)
 			}
 			var journals int
-			if err := pool.db.Get(&journals, "SELECT COUNT(*) FROM firmware_uploads"); err != nil || journals != 0 {
+			if err := pool.db.Get(&journals, "SELECT COUNT(*) FROM firmware_uploads"); err != nil || journals != 1 {
 				t.Fatalf("remaining upload journals %d (%v)", journals, err)
 			}
 		})
-	}
-}
-
-func TestFirmwareUploadRecoverySkipsUnrelatedOrAmbiguousJobs(t *testing.T) {
-	payload := models.FirmwareUpdatePayload{Component: "BIOS", CatalogPath: "firmware/BIOS.exe"}
-	old := redfish.IDRACJob{ID: "JID_old", JobType: "FirmwareUpdate", Name: "Firmware Update: BIOS"}
-	correct := redfish.IDRACJob{ID: "JID_correct", JobType: "FirmwareUpdate", Name: "Firmware Update: BIOS"}
-	unrelated := redfish.IDRACJob{ID: "JID_other", JobType: "FirmwareUpdate", Name: "Firmware Update: Network Card"}
-	previous := map[string]bool{old.ID: true}
-	for _, queue := range [][]redfish.IDRACJob{{old, unrelated}, {old, correct, unrelated}, {old}} {
-		if got := findUploadedFirmwareJob(payload, previous, queue); got != "" {
-			t.Fatalf("incorrectly linked %s from %v", got, queue)
-		}
 	}
 }
 
@@ -421,24 +443,15 @@ func TestRestartedUploadAlertsOnceAndNeverAdoptsLateJob(t *testing.T) {
 	workerExec(t, pool, `INSERT INTO jobs (id,server_id,type,status,payload)
 		VALUES ('upload','test','firmware_update','running','{"component":"BIOS"}')`)
 	workerExec(t, pool, `INSERT INTO firmware_uploads (job_id,previous_job_ids) VALUES ('upload','{}')`)
-	var visible atomic.Bool
-	client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		if visible.Load() {
-			_, _ = io.WriteString(w, `{"Members":[{"Id":"JID_late","Name":"Firmware Update: BIOS"}]}`)
-			return
-		}
-		_, _ = io.WriteString(w, `{"Members":[]}`)
-	})
 	for range 2 {
 		pool.recoverInterruptedFirmwareJobs()
-		pool.recoverPendingFirmwareUpload(t.Context(), client, "test")
+		pool.recoverPendingFirmwareUpload(t.Context(), "test")
 	}
 	if len(alerts.events) != 1 {
 		t.Errorf("uncertainty alerts %v", alerts.events)
 	}
 	workerExec(t, pool, "UPDATE firmware_uploads SET upload_started=unixepoch()-3600")
-	visible.Store(true)
-	pool.recoverPendingFirmwareUpload(t.Context(), client, "test")
+	pool.recoverPendingFirmwareUpload(t.Context(), "test")
 	var unchanged int
 	if err := pool.db.Get(&unchanged, "SELECT count(*) FROM jobs WHERE idrac_job_id IS NULL AND result=? AND status='running'", uncertainFirmwareUpload); err != nil || unchanged != 1 || len(alerts.events) != 1 {
 		t.Fatalf("late match or repeated alert: unchanged=%d alerts=%v err=%v", unchanged, alerts.events, err)
@@ -451,14 +464,8 @@ func TestUnmatchedUploadBlocksUntilLocalDismissal(t *testing.T) {
 		('first','test','firmware_update','running','{"component":"BIOS"}'),
 		('next','test','firmware_update','queued','invalid')`)
 	workerExec(t, pool, "INSERT INTO firmware_uploads(job_id,previous_job_ids) VALUES ('first','{}')")
-	client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("unexpected mutation %s", r.Method)
-		}
-		_, _ = io.WriteString(w, `{"Members":[{"Id":"JID_1","Name":"Different Name","JobType":"FirmwareUpdate"}]}`)
-	})
 	for range 2 {
-		pool.recoverPendingFirmwareUpload(t.Context(), client, "test")
+		pool.recoverPendingFirmwareUpload(t.Context(), "test")
 		pool.processNextFirmwareJob(t.Context())
 	}
 	if got := flushAlerts(t, pool, sent); got != "unknown" {
@@ -493,5 +500,149 @@ func TestCriticalAlertResetsOnWarningButNotMissingHealth(t *testing.T) {
 	}
 	if got := flushAlerts(t, pool, sent); got != "CRITICAL CRITICAL" {
 		t.Fatalf("critical transitions %q", got)
+	}
+}
+
+func TestRecoverySurvivesRestartBeforeNotifierDrains(t *testing.T) {
+	pool, _ := newTestPool(t)
+	client, health := alertRedfish(t)
+	workerExec(t, pool, "UPDATE server_cache SET status='offline',last_seen=CURRENT_TIMESTAMP,system_json='{\"Status\":{\"Health\":\"Critical\"}}'")
+	workerExec(t, pool, `INSERT INTO notification_dedup VALUES ('test','server_offline',CURRENT_TIMESTAMP),('test','health_critical',CURRENT_TIMESTAMP)`)
+	// Drop everything still in the old process's notification channel.
+	pool.notif = notifier.New(pool.db)
+	health.Store("OK")
+	pool.pollSystem(t.Context(), client, "test", "fixture", &systemPollState{})
+	if got, _ := pool.previousStatus("test"); got != "online" {
+		t.Fatal("recovery was not saved")
+	}
+	if err := pool.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := database.Open(pool.cfg.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	pool.db = restarted
+	sent := startTestSMTP(t, pool, false, true)
+	var state systemPollState
+	health.Store("offline")
+	for range offlineAfterFailures {
+		pool.pollSystem(t.Context(), client, "test", "fixture", &state)
+	}
+	health.Store("Critical")
+	pool.pollSystem(t.Context(), client, "test", "fixture", &state)
+	if got := flushAlerts(t, pool, sent); got != "OFFLINE CRITICAL" {
+		t.Fatalf("new incidents after restart delivered %q", got)
+	}
+}
+
+func TestUploadPreflightBlocksPendingOrUnresolvedFirmware(t *testing.T) {
+	for _, tc := range []struct {
+		name, queue, local string
+	}{
+		{"scheduled after dismissal", `{"Members":[{"Id":"late","Name":"Firmware Update: BIOS","JobType":"FirmwareUpdate","JobState":"Scheduled"}],"Members@odata.count":1}`, ""},
+		{"package", `{"Members":[{"Id":"late","Name":"BIOS.EXE","JobState":"Running"}],"Members@odata.count":1}`, ""},
+		{"unknown component", `{"Members":[{"Id":"late","JobType":"FirmwareUpdate","JobState":"New"}],"Members@odata.count":1}`, ""},
+		{"unknown state", `{"Members":[{"Id":"late","Name":"Firmware Update: BIOS"}],"Members@odata.count":1}`, ""},
+		{"tracked different version", `{"Members":[],"Members@odata.count":0}`, `{"component":"bios","catalog_path":"other.exe","version":"2"}`},
+		{"tracked package", `{"Members":[],"Members@odata.count":0}`, `{"component":"System BIOS","catalog_path":"firmware/BIOS.exe"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, _ := newTestPool(t)
+			workerExec(t, pool, "INSERT INTO jobs (id,server_id,type,status) VALUES ('upload','test','firmware_update','running')")
+			if tc.local != "" {
+				workerExec(t, pool, "INSERT INTO jobs (id,server_id,type,status,payload,idrac_job_id) VALUES ('other','test','firmware_update','running',?,'remote')", tc.local)
+			}
+			var uploads atomic.Int32
+			client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					uploads.Add(1)
+					w.Header().Set("Location", "/redfish/v1/TaskService/Tasks/JID_duplicate")
+					w.WriteHeader(202)
+					return
+				}
+				fmt.Fprint(w, tc.queue)
+			})
+			pool.stageFirmware(t.Context(), client, models.Job{ID: "upload", ServerID: "test"}, models.FirmwareUpdatePayload{Component: "BIOS", CatalogPath: "firmware/BIOS.exe"}, "BIOS.exe", strings.NewReader("pkg"), 3)
+			var result string
+			if err := pool.db.Get(&result, "SELECT result FROM jobs WHERE id='upload' AND status='failed'"); err != nil || !strings.Contains(result, "not uploaded") || uploads.Load() != 0 {
+				t.Fatalf("uploads=%d result=%q err=%v", uploads.Load(), result, err)
+			}
+		})
+	}
+}
+
+func TestTrackedFirmwareStillPendingAfterRepeated404WithPartialQueue(t *testing.T) {
+	pool, _ := newTestPool(t)
+	workerExec(t, pool, `INSERT INTO jobs (id,server_id,type,status,idrac_job_id)
+		VALUES ('job','test','firmware_update','running','JID_pending')`)
+	client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/Jobs") {
+			w.WriteHeader(206)
+			fmt.Fprint(w, `{"Members":[],"Members@odata.count":0}`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	var misses map[string]int
+	for range 4 {
+		misses = pool.checkJobs(t.Context(), client, "test", misses)
+	}
+	var status string
+	if err := pool.db.Get(&status, "SELECT status FROM jobs WHERE id='job'"); err != nil || status != "running" {
+		t.Fatalf("partial queue released an unresolved upload: %q, %v", status, err)
+	}
+}
+
+func TestGatewayErrorThenDismissalDoesNotRepeatScheduledUpload(t *testing.T) {
+	pool, _ := newTestPool(t)
+	var uploads atomic.Int32
+	var visible atomic.Bool
+	client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_, _ = io.Copy(io.Discard, r.Body)
+			uploads.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if visible.Load() {
+			fmt.Fprint(w, `{"Members":[{"Id":"late","Name":"Firmware Update: BIOS","JobState":"Scheduled"}],"Members@odata.count":1}`)
+			return
+		}
+		fmt.Fprint(w, `{"Members":[],"Members@odata.count":0}`)
+	})
+	stage := func(id string) {
+		workerExec(t, pool, `INSERT INTO jobs(id,server_id,type,status,payload) VALUES (?,'test','firmware_update','running','{"component":"BIOS","catalog_path":"BIOS.exe"}')`, id)
+		pool.stageFirmware(t.Context(), client, models.Job{ID: id, ServerID: "test"}, models.FirmwareUpdatePayload{Component: "BIOS", CatalogPath: "BIOS.exe"}, "BIOS.exe", strings.NewReader("pkg"), 3)
+	}
+	stage("first")
+	router := gin.New()
+	router.POST("/servers/:id/jobs/:jid/dismiss", api.NewJobsHandler(pool.db, pool.hub).DismissFirmwareUpload)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("POST", "/servers/test/jobs/first/dismiss", strings.NewReader(`{"confirm_local_only":true}`)))
+	if rec.Code != 204 {
+		t.Fatalf("dismissal failed: %d %s", rec.Code, rec.Body)
+	}
+	visible.Store(true)
+	stage("retry")
+	var result string
+	if err := pool.db.Get(&result, `SELECT result FROM jobs WHERE id='retry' AND status='failed'`); err != nil || !strings.Contains(result, "late") || uploads.Load() != 1 {
+		t.Fatalf("uploads=%d result=%q err=%v", uploads.Load(), result, err)
+	}
+}
+
+func TestRecoveryAndAlertResetCommitTogether(t *testing.T) {
+	pool, _ := newTestPool(t)
+	workerExec(t, pool, "UPDATE server_cache SET status='offline'")
+	workerExec(t, pool, `CREATE TRIGGER reject_reset BEFORE INSERT ON notification_resets
+		WHEN NEW.event='health_critical' BEGIN SELECT RAISE(ABORT,'test failure'); END`)
+	client, health := alertRedfish(t)
+	health.Store("OK")
+	pool.pollSystem(t.Context(), client, "test", "fixture", &systemPollState{})
+	var count int
+	status, err := pool.previousStatus("test")
+	if err != nil || status != "offline" || pool.db.Get(&count, "SELECT count(*) FROM notification_resets") != nil || count != 0 {
+		t.Fatalf("partial recovery: status=%q pending=%d err=%v", status, count, err)
 	}
 }

@@ -39,7 +39,7 @@ func (n *recordingNotifier) SendAsync(event, serverID, subject, body string) {
 	n.Send(event, serverID, subject, body)
 }
 
-func (n *recordingNotifier) ClearDedup(context.Context, string, string) {}
+func (n *recordingNotifier) ClearDedup(context.Context, string, string, string) {}
 
 func newTestPool(t *testing.T) (*Pool, *recordingNotifier) {
 	t.Helper()
@@ -173,6 +173,8 @@ func TestRecoveryKeepsStagedJobsAndPollerFinishesTerminalJobs(t *testing.T) {
 	checkStatus("staged", models.JobStatusRunning)
 	client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		switch filepath.Base(r.URL.Path) {
+		case "Jobs":
+			_, _ = io.WriteString(w, `{"Members":[],"Members@odata.count":0}`)
 		case "JID_errors":
 			_, _ = io.WriteString(w, `{"JobState":"CompletedWithErrors"}`)
 		case "JID_reboot":

@@ -243,7 +243,7 @@ func TestConsoleOnlyAuthenticatesWithPinnedOrVerifiedReplacement(t *testing.T) {
 	}
 }
 
-func TestActiveDeleteChecksEntireQueueAfter404(t *testing.T) {
+func TestActiveDeleteRequiresSingleSnapshotAfter404(t *testing.T) {
 	for _, tc := range []struct {
 		state, page string
 		want        int
@@ -251,7 +251,8 @@ func TestActiveDeleteChecksEntireQueueAfter404(t *testing.T) {
 		{"running", `{"Members":[{"Id":"JID_fixture"}]}`, 502},
 		{"queued", `{"Members":[{"Id":"JID_fixture"}]}`, 502},
 		{"queued", `{"Members":[]}`, 502},
-		{"running", `{"Members":[{"Id":"JID_2"}]}`, 204},
+		{"running", `{"Members":[{"Id":"JID_2"}]}`, 502},
+		{"running", "", 204},
 	} {
 		t.Run(tc.state+tc.page, func(t *testing.T) {
 			var reads atomic.Int32
@@ -261,6 +262,10 @@ func TestActiveDeleteChecksEntireQueueAfter404(t *testing.T) {
 					return
 				}
 				reads.Add(1)
+				if tc.page == "" {
+					fmt.Fprint(w, `{"Members":[{"Id":"JID_1"}],"Members@odata.count":1}`)
+					return
+				}
 				if r.URL.Query().Get("$skip") == "1" {
 					fmt.Fprint(w, tc.page)
 					return
@@ -273,7 +278,7 @@ func TestActiveDeleteChecksEntireQueueAfter404(t *testing.T) {
 				VALUES ('job','test','firmware_update',?,'/redfish/v1/TaskService/Tasks/JID_fixture')`, tc.state)
 			got := request(t, router, "DELETE", "/api/v1/servers/test/jobs/job", nil)
 			var rows int
-			if err := db.Get(&rows, "SELECT COUNT(*) FROM jobs"); err != nil || got.Code != tc.want || (rows == 0) != (tc.want == 204) || reads.Load() != 2 {
+			if err := db.Get(&rows, "SELECT COUNT(*) FROM jobs"); err != nil || got.Code != tc.want || (rows == 0) != (tc.want == 204) || reads.Load() != 1 {
 				t.Fatalf("status=%d rows=%d queue reads=%d err=%v", got.Code, rows, reads.Load(), err)
 			}
 		})
@@ -344,6 +349,31 @@ func TestDisabledHostKeyRecoveryExplainsManualPath(t *testing.T) {
 		rec := request(t, router, method, "/api/v1/servers/test/console/host-key", nil)
 		if rec.Code != 403 || !strings.Contains(rec.Body.String(), "proxy authentication") || !strings.Contains(rec.Body.String(), "README") {
 			t.Errorf("%s: %d %s", method, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestPortBounds(t *testing.T) {
+	_, router := testRouter(t, false, "https://127.0.0.1:443")
+	for _, tc := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"PUT", "/servers/test", `{"port":%d}`, 200},
+		{"POST", "/servers", `{"name":"fixture","hostname":"fixture%[1]d.invalid","username":"fixture","password":"fixture","port":%[1]d}`, 201},
+		{"PUT", "/settings/notifications", `{"smtp_port":%d}`, 200},
+	} {
+		for _, port := range []int{-1, 0, 1, 65535, 65536} {
+			want := tc.want
+			if port < 1 || port > 65535 {
+				want = 400
+			}
+			req := httptest.NewRequest(tc.method, "/api/v1"+tc.path, strings.NewReader(fmt.Sprintf(tc.body, port)))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Errorf("%s port %d: status %d, want %d", tc.path, port, rec.Code, want)
+			}
 		}
 	}
 }
