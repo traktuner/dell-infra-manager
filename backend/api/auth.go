@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log"
 	"net/http"
 	"strings"
 
@@ -8,12 +9,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// User represents the currently-authenticated identity, lifted from the
-// reverse proxy's auth headers.
+// User comes from the signed ID token or the trusted reverse proxy.
 type User struct {
-	Email  string   `json:"email"`
-	Name   string   `json:"name,omitempty"`
-	Groups []string `json:"groups,omitempty"`
+	Subject string   `json:"sub,omitempty"`
+	Email   string   `json:"email"`
+	Name    string   `json:"name,omitempty"`
+	Groups  []string `json:"groups,omitempty"`
 }
 
 // ctxUserKey is the gin context key under which the authenticated User is stored.
@@ -83,7 +84,19 @@ func MeHandler(cfg config.AuthConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"user":         ctxUser(c),
-			"auth_enabled": cfg.Enabled,
+			"auth_enabled": cfg.Authenticated(),
+			"oidc":         cfg.OIDC != nil,
 		})
 	}
+}
+
+// Log the actor and attempted operation before a potentially long-lived
+// console connection. Never include request bodies, cookies or query strings.
+func auditRequest(c *gin.Context) {
+	if c.FullPath() != "" {
+		user := ctxUser(c)
+		log.Printf("audit user=%q sub=%q method=%s route=%q server=%q job=%q",
+			user.Email, user.Subject, c.Request.Method, c.FullPath(), c.Param("id"), c.Param("jid"))
+	}
+	c.Next()
 }

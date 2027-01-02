@@ -4,6 +4,10 @@ Self-hosted Dell PowerEdge / iDRAC9 management tool. Replaces Dell OpenManage
 Enterprise for homelab and small-business setups — single static Go binary,
 embedded SvelteKit UI, talks Redfish straight to iDRAC.
 
+**Access is open by default.** Anyone who can reach the manager can control
+servers. Restrict network access and [configure authentication](#web-access)
+before exposing it to users.
+
 ## Quick start — three options
 
 ### 1. Proxmox LXC appliance (recommended for resilience)
@@ -43,6 +47,73 @@ and run from any directory containing a writable `data/` folder.
 - Bulk power actions and bulk firmware updates across the fleet
 - WebSocket push for thermal / job status / power-state changes
 
+## Web access
+
+Choose one mode. Without authentication settings the manager stays open.
+For a trusted authentication proxy, use `AUTH_ENABLED=true`. The proxy must
+strip incoming identity headers, set `X-Auth-Request-Email` and be the only
+route to the application. Override the header names with `AUTH_USER_HEADER`,
+`AUTH_NAME_HEADER` and `AUTH_GROUP_HEADER` if needed.
+
+### Keycloak single sign-on
+
+Everyone admitted has full administrative access, including power, firmware,
+KVM and SSH host key management. Use a dedicated group. Example environment
+(replace all example values with your own):
+
+```dotenv
+AUTH_METHODS=oidc
+PUBLIC_URL=https://manager.example.org
+OIDC_ISSUER=https://id.example.org/realms/home
+OIDC_CLIENT_ID=dell-infra-manager
+OIDC_CLIENT_SECRET_FILE=/run/secrets/manager-oidc/client-secret
+OIDC_AUTHZ=claims
+OIDC_ALLOWED_GROUPS=/infrastructure/idrac-admins
+OIDC_BUTTON_LABEL=Sign in with Keycloak
+OIDC_AUTO_REDIRECT=true
+```
+
+Only the last two settings are optional. The defaults are `Sign in with
+single sign-on` and `false`. Automatic sign-in pauses after sign-out or
+a failed login. Keep `PUBLIC_URL` at the HTTPS origin without a path. Mount
+the secret as a read-only file. OIDC is configured through the environment
+only. Proxy authentication must be off. Missing required settings, unknown
+`AUTH_*`, `OIDC_*` or `WEB_SESSION_*` variables, empty group lists and failed
+issuer discovery prevent startup. Removing **all** authentication settings
+opens the app.
+
+1. In Keycloak create an OpenID Connect client. Enable client authentication
+   and Standard flow, require PKCE with S256 and leave other grants off.
+   Keep refresh tokens enabled and the default `profile` and `email` scopes.
+2. Set the exact valid redirect URI to
+   `https://manager.example.org/api/auth/oidc/callback` and the valid post
+   logout redirect URI to `https://manager.example.org/login?signed_out=1`.
+   Use your public origin for both. Avoid wildcards.
+3. In the dedicated client scope add a **Group Membership** mapper with
+   token claim name `groups`, **Full group path** and **Add to ID token** on.
+   Assign the intended administrators. The comma-separated allow-list must
+   match at least one signed group. A full path matches exactly. A bare
+   `admins` matches `admins` or `/admins` only, never `/other/admins`.
+4. Terminate HTTPS at a trusted ingress. Preserve Host, Origin and WebSocket
+   upgrades. Omit callback query strings from access logs. For Kubernetes
+   use one replica, disable service links if they inject reserved variables,
+   mount a Secret and keep `/healthz` for probes. For internal routing map
+   the public issuer hostname to the internal ingress Service IP with
+   `hostAliases`. Allow HTTPS egress to that listener (the destination pod
+   and target port after DNAT). Preserve the issuer URL and TLS validation.
+
+Only `GET /healthz`, `GET /login`, the login start at `GET /api/auth/oidc/login`
+and its callback are public. Use the same HTTPS origin for WebSockets and
+writes. The app logs attempted operations with the user and stable subject.
+Session and refresh data stay in process memory. A restart signs everyone
+out. The browser receives a Secure, HttpOnly, SameSite=Lax session cookie.
+The app verifies group membership at sign-in, immediately with a refresh
+grant and again every five minutes during use, including open WebSockets.
+A failed check ends the session. Sessions expire after one hour without
+HTTP activity or twelve hours total. **Sign out** posts to
+`/api/auth/logout`, ends the local session and opens Keycloak logout.
+Confirm there to end the Keycloak session as well.
+
 ## iDRAC connection security
 
 Enable **Verify TLS Certificate** for each iDRAC that presents a certificate
@@ -51,13 +122,13 @@ remains off by default for existing and factory-configured iDRAC certificates.
 
 The SSH console stores the host key fingerprint and key type on first contact.
 Make the first connection on a trusted network. SSH refuses a different key
-before sending the iDRAC password. With proxy authentication enabled, open
+before sending the iDRAC password. With OIDC or proxy authentication enabled, open
 **Check SSH host key** after the SSH console disconnects to see the saved and
 current fingerprints. Verify the current fingerprint directly on your iDRAC,
 then select **Forget old key and trust verified key** to replace the saved key
 and reconnect.
 
-With proxy authentication disabled, the web console cannot inspect or replace
+With authentication disabled, the web console cannot inspect or replace
 SSH host keys. For a legitimate change, use this manual recovery procedure.
 
 1. Verify the new SHA256 fingerprint and key type directly on the intended

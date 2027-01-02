@@ -209,17 +209,19 @@ func (h *VNCHandler) Proxy(c *gin.Context) {
 	}
 
 	log.Printf("vnc[%s] proxy → %s", s.Name, addr)
-	pipeWStoTCP(wsConn, tcpConn)
+	pipeWStoTCP(c.Request.Context(), wsConn, tcpConn)
 	log.Printf("vnc[%s] proxy closed", s.Name)
 }
 
 // pipeWStoTCP forwards bytes both ways between a WebSocket and a TCP connection.
 // Returns when either side closes.
-func pipeWStoTCP(ws *websocket.Conn, tcp net.Conn) {
+func pipeWStoTCP(parent context.Context, ws *websocket.Conn, tcp net.Conn) {
 	defer ws.Close(websocket.StatusNormalClosure, "")
 	defer tcp.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(parent, func() { _ = tcp.Close() })
+	defer stop()
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	// TCP → WS

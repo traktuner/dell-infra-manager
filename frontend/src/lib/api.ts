@@ -27,8 +27,18 @@ class RetryRequired extends Error {
 	}
 }
 
+// Only a session challenge should navigate. iDRAC/VNC and the trusted
+// proxy can also return 401. Never replay a mutation after signing in.
+export async function sessionFetch(path: string, init?: RequestInit): Promise<Response> {
+	const res = await fetch(path, init);
+	if (res.status === 401 && res.headers.get('WWW-Authenticate') === 'OIDC') {
+		window.location.replace('/login');
+	}
+	return res;
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-	const res = await fetch(BASE + path, {
+	const res = await sessionFetch(BASE + path, {
 		method,
 		headers: body ? { 'Content-Type': 'application/json' } : {},
 		body: body ? JSON.stringify(body) : undefined
@@ -196,6 +206,7 @@ export const api = {
 			request<{
 				user: { email: string; name?: string; groups?: string[] };
 				auth_enabled: boolean;
+				oidc: boolean;
 			}>('GET', '/me')
 	},
 	settings: {

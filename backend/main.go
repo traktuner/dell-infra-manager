@@ -44,10 +44,15 @@ func main() {
 	hub := api.NewHub()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go hub.Run(ctx)
 
 	// Notifier (SMTP) — settings live in DB, single instance reused everywhere.
 	notif := notifier.New(db)
+	// Validate authentication before starting background work.
+	router, err := api.NewRouter(db, hub, cfg, notif, staticFiles)
+	if err != nil {
+		log.Fatalf("authentication: %v", err)
+	}
+	go hub.Run(ctx)
 	go notif.Run(ctx)
 
 	// Background workers
@@ -58,9 +63,6 @@ func main() {
 	// runner. Done here (not in api.NewRouter) to avoid an api → worker
 	// import cycle.
 	api.SetFirmwareDigestRunner(pool.RunFirmwareDigest)
-
-	// HTTP router
-	router := api.NewRouter(db, hub, cfg, notif, staticFiles)
 
 	srv := &http.Server{
 		Addr:    cfg.Server.Host + ":" + cfg.Server.Port,

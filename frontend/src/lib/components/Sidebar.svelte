@@ -2,6 +2,7 @@
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { api } from '$lib/api';
+	import { wsManager } from '$lib/websocket';
 	import {
 		LayoutDashboard,
 		Server,
@@ -10,6 +11,7 @@
 		Cpu,
 		Settings,
 		ChevronRight,
+		LogOut,
 		User as UserIcon
 	} from '@lucide/svelte';
 
@@ -25,17 +27,30 @@
 
 	let userEmail = $state<string | null>(null);
 	let authEnabled = $state(false);
+	let oidc = $state(false);
 
 	onMount(async () => {
 		try {
 			const me = await api.auth.me();
 			authEnabled = me.auth_enabled;
+			oidc = me.oidc;
 			userEmail = me.user.email;
 		} catch {
 			// /me failure shouldn't block UI
 		}
 	});
 </script>
+
+{#snippet logout()}
+	{#if oidc}
+		<form method="POST" action="/api/auth/logout" data-sveltekit-reload onsubmit={() => wsManager.disconnect()}>
+			<button class="flex min-h-10 items-center gap-2 text-xs text-zinc-300 hover:text-white" title="Sign out">
+				<LogOut class="h-4 w-4" />
+				<span class="sr-only md:not-sr-only">Sign out</span>
+			</button>
+		</form>
+	{/if}
+{/snippet}
 
 <aside class="sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900 md:flex">
 	<!-- Logo -->
@@ -69,11 +84,12 @@
 
 	<!-- User badge -->
 	<div class="px-3 py-3 border-t border-zinc-800">
-		{#if authEnabled && userEmail && userEmail !== 'anonymous'}
+		{#if authEnabled && userEmail}
 			<div class="flex items-center gap-2 text-xs px-2 py-1.5 rounded-lg bg-zinc-800/50" title={userEmail}>
 				<UserIcon class="w-3.5 h-3.5 text-zinc-500 shrink-0" />
 				<span class="text-zinc-400 truncate">{userEmail}</span>
 			</div>
+			{@render logout()}
 		{:else}
 			<div class="text-xs text-zinc-600 px-2">
 				{authEnabled ? 'Not authenticated' : 'Auth disabled'}
@@ -89,10 +105,11 @@
 		</div>
 		<span class="text-sm font-semibold text-zinc-100">iDRAC Manager</span>
 	</a>
-	{#if authEnabled && userEmail && userEmail !== 'anonymous'}
+	{#if authEnabled && userEmail}
 		<div class="flex max-w-32 items-center gap-1.5 text-xs text-zinc-400" title={userEmail}>
 			<UserIcon class="h-4 w-4 shrink-0" />
 			<span class="truncate">{userEmail}</span>
+			{@render logout()}
 		</div>
 	{:else}
 		<span class="text-xs text-zinc-500">{authEnabled ? 'Not authenticated' : 'Auth disabled'}</span>

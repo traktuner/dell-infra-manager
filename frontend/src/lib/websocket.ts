@@ -1,3 +1,4 @@
+import { api } from './api';
 import type { WSEvent } from './types';
 
 type EventHandler = (event: WSEvent) => void;
@@ -24,7 +25,12 @@ class WebSocketManager {
 		};
 
 		this.ws.onclose = () => {
-			this.scheduleReconnect();
+			if (!this.ws) return;
+			// A closed socket has no HTTP response visible to JS. Check for
+			// session expiry before reconnecting, also on otherwise idle pages.
+			void api.auth.me().catch(() => {}).finally(() => {
+				if (this.ws) this.scheduleReconnect();
+			});
 		};
 
 		this.ws.onerror = () => {

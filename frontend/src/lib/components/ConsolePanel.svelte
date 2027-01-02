@@ -9,7 +9,7 @@
 	 *   3. Bei Fehler (kein Enterprise, Redfish nicht erreichbar) → SSH/SOL.
 	 */
 	import { onMount, onDestroy } from 'svelte';
-	import { api, type SSHHostKeyChange } from '$lib/api';
+	import { api, sessionFetch, type SSHHostKeyChange } from '$lib/api';
 
 	import { Terminal } from '@xterm/xterm';
 	import { FitAddon } from '@xterm/addon-fit';
@@ -160,7 +160,7 @@
 
 	async function fetchVNCPassword(): Promise<string | null> {
 		try {
-			const res = await fetch(
+			const res = await sessionFetch(
 				`/api/v1/servers/${serverId}/vnc/password`,
 				{ headers: { 'X-VNC-Token': vncToken } }
 			);
@@ -182,7 +182,7 @@
 		mode = 'sol';
 		authEnabled = null;
 		api.auth.me().then((me) => { authEnabled = me.auth_enabled; }).catch(() => {
-			hostKeyStatus = 'Could not verify proxy authentication. Reload the page to check SSH host keys.';
+			hostKeyStatus = 'Could not verify authentication. Reload the page to check SSH host keys.';
 		});
 		connState = 'connecting';
 		setTimeout(initSOLTerminal, 0);
@@ -334,7 +334,7 @@
 
 	{#if showHostKeyOptions && authEnabled === false}
 		<p role="status" class="border-b border-zinc-800 px-4 py-2 text-sm text-amber-300">
-			Checking or replacing an SSH host key here requires proxy authentication, which is disabled.
+			Checking or replacing an SSH host key here requires OIDC or proxy authentication.
 			See “iDRAC connection security” in the README for manual recovery.
 		</p>
 	{:else if hostKeyStatus}

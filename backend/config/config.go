@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"log"
 	"os"
 	"strconv"
@@ -18,14 +19,13 @@ type Config struct {
 	Auth     AuthConfig     `mapstructure:"auth"`
 }
 
-// AuthConfig wires the app to a reverse proxy that has already authenticated
-// the request (Traefik forward-auth, oauth2-proxy, Cloudflare Access, etc.).
-// We trust the upstream's identity headers and never do auth ourselves.
+// Enabled selects trusted proxy headers. OIDC is configured separately.
 type AuthConfig struct {
-	Enabled     bool   `mapstructure:"enabled"`      // false = open access (dev mode)
-	UserHeader  string `mapstructure:"user_header"`  // default "X-Auth-Request-Email"
-	NameHeader  string `mapstructure:"name_header"`  // optional pretty name
-	GroupHeader string `mapstructure:"group_header"` // optional, comma-separated
+	OIDC        *OIDCConfig `mapstructure:"-"`
+	Enabled     bool        `mapstructure:"enabled"`
+	UserHeader  string      `mapstructure:"user_header"`  // default "X-Auth-Request-Email"
+	NameHeader  string      `mapstructure:"name_header"`  // optional pretty name
+	GroupHeader string      `mapstructure:"group_header"` // optional, comma-separated
 }
 
 type ServerConfig struct {
@@ -72,12 +72,33 @@ func Load() *Config {
 	setDefaults(v)
 
 	if err := v.ReadInConfig(); err != nil {
-		log.Printf("config file not found, using defaults: %v", err)
+		var missing viper.ConfigFileNotFoundError
+		if !errors.As(err, &missing) {
+			log.Fatal("cannot read configuration")
+		}
 	}
 
+	// A misspelled auth section or an attempt to put the environment-only
+	// OIDC settings in YAML must never silently select open access.
+	for _, key := range v.AllKeys() {
+		switch key {
+		case "auth.enabled", "auth.user_header", "auth.name_header", "auth.group_header":
+			continue
+		}
+		if key == "auth" || key == "oidc" || key == "public_url" ||
+			strings.HasPrefix(key, "auth.") || strings.HasPrefix(key, "oidc.") ||
+			strings.HasPrefix(key, "auth_") || strings.HasPrefix(key, "oidc_") {
+			log.Fatal("unsupported authentication configuration in YAML")
+		}
+	}
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
-		log.Fatalf("failed to unmarshal config: %v", err)
+		log.Fatal("invalid configuration")
+	}
+	var err error
+	cfg.Auth.OIDC, err = parseOIDC(os.Environ(), cfg.Auth.Enabled)
+	if err != nil {
+		log.Fatal(err)
 	}
 	// Kubernetes injects SERVER_PORT=tcp://... for a Service named "server".
 	for _, key := range []string{"DELL_INFRA_MANAGER_SERVER_PORT", "SERVER_PORT"} {

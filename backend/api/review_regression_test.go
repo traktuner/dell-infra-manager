@@ -64,7 +64,11 @@ func testRouter(t *testing.T, auth bool, target string) (*sqlx.DB, *gin.Engine) 
 		Polling: config.PollingConfig{BiosIntervalHours: 1},
 	}
 	hub := NewHub()
-	return db, NewRouter(db, hub, cfg, notifier.New(db), fstest.MapFS{})
+	router, err := NewRouter(db, hub, cfg, notifier.New(db), fstest.MapFS{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, router
 }
 
 func mustExec(t *testing.T, db *sqlx.DB, query string, args ...any) {

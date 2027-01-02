@@ -36,3 +36,17 @@ test('live job deletion uses only the selected remote resource and state', async
 	assert.equal(opts.method, 'DELETE');
 	assert.deepEqual(JSON.parse(opts.body), { confirm_delete: true, state: 'New' });
 });
+
+test('only an OIDC session challenge redirects, without retrying a write', async (t) => {
+	const redirects = [];
+	const headers = new Headers();
+	const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'denied' }, { status: 401, headers }));
+	globalThis.window = { location: { replace: (path) => redirects.push(path) } };
+	t.after(() => { delete globalThis.window; });
+	await assert.rejects(api.auth.me(), /denied/);
+	assert.deepEqual(redirects, []);
+	headers.set('WWW-Authenticate', 'OIDC');
+	await assert.rejects(api.servers.delete('test'), /denied/);
+	assert.deepEqual(redirects, ['/login']);
+	assert.equal(fetch.mock.callCount(), 2);
+});
