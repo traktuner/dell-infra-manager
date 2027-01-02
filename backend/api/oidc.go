@@ -2,8 +2,9 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/cipher"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"html/template"
 	"net/http"
@@ -26,29 +27,29 @@ const (
 	loginLifetime  = 10 * time.Minute
 )
 
-type loginFlow struct {
-	state, nonce, verifier string
-	expires                time.Time
-}
-
 type oidcAuth struct {
 	cfg       *config.OIDCConfig
 	client    *http.Client
 	oauth     oauth2.Config
-	verifier  *oidc.IDTokenVerifier
+	provider  *oidc.Provider
 	logoutURL string
 
 	mu       sync.Mutex
-	flows    map[[32]byte]loginFlow
+	seal     cipher.AEAD
+	minutes  map[int64]*loginMinute
 	sessions map[[32]byte]*oidcSession
 }
 
 func newOIDC(cfg *config.OIDCConfig, transport http.RoundTripper) (*oidcAuth, error) {
+	seal, err := newFlowCipher()
+	if err != nil {
+		return nil, err
+	}
 	a := &oidcAuth{
 		cfg: cfg,
 		client: &http.Client{Transport: transport, Timeout: 10 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		flows: make(map[[32]byte]loginFlow), sessions: make(map[[32]byte]*oidcSession),
+		seal: seal, minutes: make(map[int64]*loginMinute), sessions: make(map[[32]byte]*oidcSession),
 	}
 	provider, err := oidc.NewProvider(oidc.ClientContext(context.Background(), a.client), cfg.Issuer)
 	if err != nil {
@@ -77,7 +78,7 @@ func newOIDC(cfg *config.OIDCConfig, transport http.RoundTripper) (*oidcAuth, er
 		Endpoint: endpoint, ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
 		RedirectURL: cfg.PublicURL + callbackPath, Scopes: []string{oidc.ScopeOpenID, "profile", "email"},
 	}
-	a.verifier = provider.Verifier(&oidc.Config{ClientID: cfg.ClientID})
+	a.provider = provider
 	logout, _ := url.Parse(metadata.Logout)
 	q := logout.Query()
 	q.Set("client_id", cfg.ClientID)
@@ -106,68 +107,37 @@ var loginPage = template.Must(template.New("login").Parse(`<!doctype html>
 <style>body{background:#09090b;color:#fafafa;font:1rem system-ui;display:grid;place-items:center;min-height:90vh}
 main{padding:1.75rem;background:#18181b;border:1px solid #3f3f46;border-radius:1rem;max-width:22rem}
 h1{font-size:1.4rem;margin-top:0}p{color:#d4d4d8}a{display:block;text-align:center;padding:.85rem 1rem;border-radius:.5rem;background:#1d4ed8;color:white;text-decoration:none;overflow-wrap:anywhere}</style>
-<main><h1>iDRAC Manager</h1><p>{{.Message}}</p><a href="/api/auth/oidc/login">{{.Label}}</a></main></html>`))
+<main><h1>iDRAC Manager</h1><p>{{.Message}}</p><a href="/api/auth/oidc/login">{{.Label}}</a>
+{{if .Expired}}<form method="post" action="/api/auth/logout"><p><button>Sign out</button></p></form>{{end}}</main></html>`))
 
 func (a *oidcAuth) login(c *gin.Context) {
 	msg := "Sign in to manage your servers."
+	marker, _ := c.Request.Cookie(redirectCookie)
+	expired := c.Query("expired") != "" || (marker != nil && marker.Value == "signed_in")
 	switch {
 	case c.Query("error") != "":
 		msg = "Sign-in failed. Check your access or try again."
 	case c.Query("signed_out") != "":
 		msg = "You have signed out."
-	case a.cfg.AutoRedirect:
+	case expired:
+		msg = "Your session has ended. Sign in to continue."
+	case a.cfg.AutoRedirect && marker == nil:
 		// Avoid a redirect loop if the IdP succeeds but the session does not stick.
-		if _, err := c.Request.Cookie(redirectCookie); err != nil {
-			setAuthCookie(c, redirectCookie, "1", 60)
-			c.Redirect(http.StatusSeeOther, "/api/auth/oidc/login")
-			return
-		}
-	}
-	c.Header("Content-Type", "text/html; charset=utf-8")
-	_ = loginPage.Execute(c.Writer, gin.H{"Message": msg, "Label": a.cfg.ButtonLabel})
-}
-
-func (a *oidcAuth) start(c *gin.Context) {
-	now := time.Now()
-	flow := loginFlow{
-		state:    rand.Text() + rand.Text(),
-		nonce:    rand.Text() + rand.Text(),
-		verifier: oauth2.GenerateVerifier(),
-		expires:  now.Add(loginLifetime),
-	}
-	id := rand.Text() + rand.Text()
-	a.mu.Lock()
-	for k, f := range a.flows {
-		if !now.Before(f.expires) {
-			delete(a.flows, k)
-		}
-	}
-	delete(a.flows, cookieKey(c, flowCookie))
-	if len(a.flows) >= 2000 {
-		a.mu.Unlock()
-		c.AbortWithStatus(http.StatusTooManyRequests)
+		setAuthCookie(c, redirectCookie, "1", 60)
+		c.Redirect(http.StatusSeeOther, "/api/auth/oidc/login")
 		return
 	}
-	a.flows[sha256.Sum256([]byte(id))] = flow
-	a.mu.Unlock()
-	setAuthCookie(c, flowCookie, id, int(loginLifetime.Seconds()))
-	c.Redirect(http.StatusSeeOther, a.oauth.AuthCodeURL(flow.state, oidc.Nonce(flow.nonce), oauth2.S256ChallengeOption(flow.verifier)))
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	_ = loginPage.Execute(c.Writer, gin.H{"Message": msg, "Label": a.cfg.ButtonLabel, "Expired": expired})
 }
 
 func (a *oidcAuth) callback(c *gin.Context) {
 	c.Header("Referrer-Policy", "no-referrer")
-	key := cookieKey(c, flowCookie)
+	flow, ok := a.openFlow(c.Request)
 	q := c.Request.URL.Query()
-	a.mu.Lock()
-	flow, ok := a.flows[key]
-	valid := ok && time.Now().Before(flow.expires) && len(q["state"]) == 1 && q.Get("state") == flow.state &&
-		(q.Get("code") != "" || q.Has("error"))
-	if valid {
-		delete(a.flows, key)
-	}
-	a.mu.Unlock()
 	fail := func() { c.Redirect(http.StatusSeeOther, "/login?error=1") }
-	if !valid {
+	if !ok || len(q["state"]) != 1 || subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(flow.State)) != 1 ||
+		(q.Get("code") == "" && !q.Has("error")) || !a.consume(flow) {
 		fail()
 		return
 	}
@@ -177,18 +147,23 @@ func (a *oidcAuth) callback(c *gin.Context) {
 		return
 	}
 	ctx := oidc.ClientContext(c.Request.Context(), a.client)
-	token, err := a.oauth.Exchange(ctx, q.Get("code"), oauth2.VerifierOption(flow.verifier))
+	token, err := a.oauth.Exchange(ctx, q.Get("code"), oauth2.VerifierOption(flow.Verifier))
 	if err != nil {
 		fail()
 		return
 	}
-	user, err := a.verify(ctx, token, flow.nonce, false)
+	s := &oidcSession{nonce: flow.Nonce, refresh: token.RefreshToken}
+	s.client = *a.client
+	s.transport.base = a.client.Transport
+	s.client.Transport = &s.transport
+	s.verifier = a.provider.VerifierContext(oidc.ClientContext(context.Background(), &s.client), &oidc.Config{ClientID: a.cfg.ClientID})
+	user, err := a.verify(ctx, token, s, false)
 	if err != nil {
 		fail()
 		return
 	}
 	// Require a working refresh grant and group mapper before admitting a user.
-	s := &oidcSession{user: user, nonce: flow.nonce, refresh: token.RefreshToken}
+	s.user = user
 	if !a.refresh(ctx, s) || !a.createSession(c, s) {
 		fail()
 		return
@@ -196,11 +171,11 @@ func (a *oidcAuth) callback(c *gin.Context) {
 	c.Redirect(http.StatusSeeOther, "/")
 }
 
-func (a *oidcAuth) verify(ctx context.Context, token *oauth2.Token, nonce string, refresh bool) (User, error) {
+func (a *oidcAuth) verify(ctx context.Context, token *oauth2.Token, s *oidcSession, refresh bool) (User, error) {
 	denied := errors.New("invalid OIDC identity or missing group")
 	raw, _ := token.Extra("id_token").(string)
-	id, err := a.verifier.Verify(ctx, raw)
-	if err != nil || id.Subject == "" || (id.Nonce != nonce && !(refresh && id.Nonce == "")) {
+	id, err := s.verifier.Verify(ctx, raw)
+	if err != nil || id.Subject == "" || (id.Nonce != s.nonce && !(refresh && id.Nonce == "")) {
 		return User{}, denied
 	}
 	var claims struct {
@@ -233,15 +208,23 @@ func (a *oidcAuth) verify(ctx context.Context, token *oauth2.Token, nonce string
 
 func (a *oidcAuth) refresh(ctx context.Context, s *oidcSession) bool {
 	// Supplying only the refresh token forces a grant even before access expiry.
-	ctx = oidc.ClientContext(ctx, a.client)
+	s.transport.transient.Store(false)
+	ctx = oidc.ClientContext(ctx, &s.client)
 	token, err := a.oauth.TokenSource(ctx, &oauth2.Token{RefreshToken: s.refresh}).Token()
 	if err != nil || token.RefreshToken == "" {
+		var refusal *oauth2.RetrieveError
+		if errors.As(err, &refusal) && (refusal.ErrorCode == "invalid_grant" || refusal.ErrorCode == "access_denied") {
+			s.transport.transient.Store(false)
+		}
 		return false
 	}
-	user, err := a.verify(ctx, token, s.nonce, true)
+	// The provider may already have rotated the token even if fetching
+	// the new signing key fails. Keep the last verified identity until retry.
+	s.refresh = token.RefreshToken
+	user, err := a.verify(ctx, token, s, true)
 	if err != nil || user.Subject != s.user.Subject {
 		return false
 	}
-	s.user, s.refresh, s.next = user, token.RefreshToken, time.Now().Add(5*time.Minute)
+	s.user, s.next = user, time.Now().Add(5*time.Minute)
 	return true
 }

@@ -32,7 +32,7 @@ class RetryRequired extends Error {
 export async function sessionFetch(path: string, init?: RequestInit): Promise<Response> {
 	const res = await fetch(path, init);
 	if (res.status === 401 && res.headers.get('WWW-Authenticate') === 'OIDC') {
-		window.location.replace('/login');
+		window.location.replace('/login?expired=1');
 	}
 	return res;
 }

@@ -74,6 +74,12 @@ func newFixture(t *testing.T) *oidcFixture {
 			"id_token_signing_alg_values_supported": []string{"ES256"}})
 	})
 	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.fault == "keys unavailable" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key}})
 	})
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
@@ -90,8 +96,14 @@ func newFixture(t *testing.T) *oidcFixture {
 			w.WriteHeader(400)
 			return
 		}
+		if refresh && f.fault == "unavailable" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if refresh && f.fault == "refused" {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
 			return
 		}
 		claims := map[string]any{"iss": issuer, "aud": "manager", "sub": "stable-id", "email": "alice@example.org", "groups": []string{"/admins"},
@@ -117,7 +129,7 @@ func newFixture(t *testing.T) *oidcFixture {
 			if refresh {
 				claims["sub"] = "bob"
 			}
-		case "signature":
+		case "signature", "keys unavailable":
 			sign = other
 		case "issuer":
 			claims["iss"] = "https://other.invalid"
@@ -228,7 +240,7 @@ func (f *oidcFixture) login(t *testing.T) (string, *oidcSession) {
 
 func TestOIDCRouteInventory(t *testing.T) {
 	f := newFixture(t)
-	public := map[string]bool{"GET /healthz": true, "GET /login": true, "GET /api/auth/oidc/login": true, "GET /api/auth/oidc/callback": true}
+	public := map[string]bool{"GET /healthz": true, "GET /login": true, "GET /api/auth/oidc/login": true, "GET /api/auth/oidc/callback": true, "POST /api/auth/logout": true}
 	count := 0
 	for _, route := range f.router.Routes() {
 		name := route.Method + " " + route.Path
@@ -251,7 +263,7 @@ func TestOIDCRouteInventory(t *testing.T) {
 	if len(public) > 0 || count == 0 {
 		t.Fatal("route inventory incomplete")
 	}
-	t.Logf("%d guarded routes, 4 public GETs", count)
+	t.Logf("%d guarded routes, 4 public GETs and same-origin logout", count)
 	for _, path := range []string{"/_app/main.js", "/download", "/api/v1/unknown"} {
 		if f.do("GET", path, "", "").Code != 401 {
 			t.Errorf("unprotected fallback %s", path)
@@ -281,7 +293,7 @@ func TestOIDCDenials(t *testing.T) {
 	if grants != 0 {
 		t.Fatal("invalid flow reached token endpoint")
 	}
-	for _, fault := range []string{"group", "nonce", "signature", "issuer", "audience", "expired", "no refresh", "missing ID", "subject", "revoked", "refused"} {
+	for _, fault := range []string{"group", "nonce", "signature", "issuer", "audience", "expired", "no refresh", "missing ID", "subject", "revoked", "refused", "unavailable"} {
 		t.Run(fault, func(t *testing.T) {
 			f.mu.Lock()
 			f.fault = fault
@@ -458,6 +470,16 @@ func TestOIDCKVMClosesOnGroupLoss(t *testing.T) {
 	}
 	defer peer.Close()
 	_ = peer.SetDeadline(deadline)
+	// A temporary outage must leave this existing tunnel usable.
+	f.mu.Lock()
+	f.fault = "unavailable"
+	f.mu.Unlock()
+	s.mu.Lock()
+	s.next = time.Now()
+	s.mu.Unlock()
+	if f.do("GET", "/api/v1/me", cookie, "").Code != 200 {
+		t.Fatal("503 ended the console session")
+	}
 	if err := ws.Write(ctx, websocket.MessageBinary, []byte("ok")); err != nil {
 		t.Fatal(err)
 	}
@@ -493,5 +515,188 @@ func TestOIDCStartupFailsClosed(t *testing.T) {
 	cfg.Auth.OIDC.Issuer = server.URL
 	if r, _, err := newRouter(nil, nil, cfg, nil, nil, server.Client().Transport); err == nil || r != nil {
 		t.Fatal("continued after failed discovery")
+	}
+}
+
+func TestOIDCExpiryRequiresClick(t *testing.T) {
+	f := newFixture(t)
+	f.auth.cfg.AutoRedirect = true
+	flow, callback := f.begin(t)
+	rec := f.do("GET", callback, flow, "")
+	marker := getCookie(t, rec, redirectCookie)
+	if f.do("GET", "/login", marker, "").Code != 200 {
+		t.Fatal("auto redirect after session cookie expired")
+	}
+	cookie, s := f.login(t)
+	s.mu.Lock()
+	s.idle = time.Now()
+	s.mu.Unlock()
+	if f.do("GET", "/api/v1/me", cookie, "").Code != 401 {
+		t.Fatal("expired session accepted")
+	}
+	for _, path := range []string{"/login?expired=1", f.do("GET", "/", cookie, "").Header().Get("Location")} {
+		page := f.do("GET", path, "", "")
+		if page.Code != 200 || !strings.Contains(page.Body.String(), `href="/api/auth/oidc/login"`) ||
+			!strings.Contains(page.Body.String(), `method="post" action="/api/auth/logout"`) {
+			t.Errorf("expired tab redirected automatically via %s", path)
+		}
+	}
+}
+
+func TestOIDCExpiredLogout(t *testing.T) {
+	f := newFixture(t)
+	cookie, s := f.login(t)
+	s.mu.Lock()
+	s.expires = time.Now()
+	s.mu.Unlock()
+	for _, header := range []string{cookie, ""} {
+		for _, origin := range []string{"", "https://other.invalid"} {
+			if f.do("POST", "/api/auth/logout", header, origin).Code != 403 {
+				t.Error("unsafe logout not refused")
+			}
+		}
+		rec := f.do("POST", "/api/auth/logout", header, appOrigin)
+		if rec.Code != 303 || rec.Header().Get("Location") != f.auth.logoutURL || s.ctx.Err() == nil {
+			t.Error("expired logout did not reach Keycloak")
+		}
+	}
+}
+
+func TestOIDCAbandonedStarts(t *testing.T) {
+	old := gin.DefaultWriter
+	gin.DefaultWriter = io.Discard
+	defer func() { gin.DefaultWriter = old }()
+	f := newFixture(t)
+	for range 2000 {
+		if f.do("GET", "/api/auth/oidc/login", "", "").Code != 303 {
+			t.Fatal("login start refused")
+		}
+	}
+	for _, bucket := range f.auth.minutes {
+		if bucket.used.BitLen() != 0 {
+			t.Fatal("abandoned starts allocated replay entries")
+		}
+	}
+	f.login(t)
+}
+
+func TestOIDCCallbackLogs(t *testing.T) {
+	var logs bytes.Buffer
+	out, errs, std := gin.DefaultWriter, gin.DefaultErrorWriter, log.Writer()
+	gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+	log.SetOutput(&logs)
+	defer func() {
+		gin.DefaultWriter, gin.DefaultErrorWriter = out, errs
+		log.SetOutput(std)
+	}()
+	f := newFixture(t)
+	logs.Reset()
+	flow, path := f.begin(t)
+	rec := f.do("GET", path, flow, "")
+	if rec.Header().Get("Location") != "/" {
+		t.Fatal("login failed")
+	}
+	f.do("GET", callbackPath+"?code=private-code&state=private-state", "", "")
+	if !strings.Contains(logs.String(), callbackPath) {
+		t.Fatal("missing callback access log")
+	}
+	for _, value := range []string{"code=fixture", strings.Split(path, "&state=")[1], "private-code", "private-state", flow, getCookie(t, rec, sessionCookie)} {
+		if strings.Contains(logs.String(), value) {
+			t.Fatal("callback data in application logs")
+		}
+	}
+}
+
+func TestOIDCFlowConsumption(t *testing.T) {
+	f := newFixture(t)
+	cookie, path := f.begin(t)
+	for _, bad := range []string{path + "wrong", strings.Replace(path, "code=fixture&", "", 1), path + "&state=extra"} {
+		rec := f.do("GET", bad, cookie, "")
+		if rec.Header().Get("Location") != "/login?error=1" || len(rec.Result().Cookies()) != 0 {
+			t.Fatal("unmatched callback changed the sign-in")
+		}
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { f.do("GET", path, cookie, "") })
+	}
+	wg.Wait()
+	f.mu.Lock()
+	grants := f.grants
+	f.mu.Unlock()
+	if grants != 2 || len(f.auth.sessions) != 1 {
+		t.Fatal("expected exactly one exchange and one admission refresh")
+	}
+	for _, action := range []string{"error", "logout"} {
+		cookie, path = f.begin(t)
+		if action == "logout" {
+			f.do("POST", "/api/auth/logout", cookie, appOrigin)
+		} else {
+			f.do("GET", strings.Replace(path, "code=fixture", "error=denied", 1), cookie, "")
+		}
+		if f.do("GET", path, cookie, "").Header().Get("Location") != "/login?error=1" {
+			t.Fatalf("replayed after %s", action)
+		}
+	}
+	// The minute bucket can outlive an individual cookie.
+	expired := loginFlow{Expires: time.Now().Add(-time.Second)}
+	f.auth.minutes[expired.Expires.Unix()/60] = &loginMinute{issued: 1}
+	if f.auth.consume(expired) {
+		t.Fatal("expired state accepted")
+	}
+}
+
+type failedGrant struct{ err error }
+
+func (t failedGrant) RoundTrip(*http.Request) (*http.Response, error) { return nil, t.err }
+
+func TestOIDCRecheckGrace(t *testing.T) {
+	for _, fault := range []string{"unavailable", "network", "timeout", "keys unavailable"} {
+		t.Run(fault, func(t *testing.T) {
+			f := newFixture(t)
+			cookie, s := f.login(t)
+			base := s.transport.base
+			switch fault {
+			case "network":
+				s.transport.base = failedGrant{io.ErrUnexpectedEOF}
+			case "timeout":
+				s.transport.base = failedGrant{context.DeadlineExceeded}
+			default:
+				f.mu.Lock()
+				f.fault = fault
+				f.mu.Unlock()
+			}
+			me := func() int { return f.do("GET", "/api/v1/me", cookie, "").Code }
+			due := time.Now().Add(-time.Minute)
+			s.next = due
+			start := time.Now()
+			if me() != 200 || !s.graceUntil.Equal(due.Add(5*time.Minute)) || s.next.Before(start.Add(15*time.Second)) ||
+				s.next.After(time.Now().Add(15*time.Second)) {
+				t.Fatal("missing bounded retry")
+			}
+			retry, limit := s.next, s.graceUntil
+			if me() != 200 || s.next != retry {
+				t.Fatal("retried before deadline")
+			}
+			s.next = time.Now()
+			if me() != 200 || s.graceUntil != limit {
+				t.Fatal("repeated failure extended grace")
+			}
+			f.mu.Lock()
+			f.fault = ""
+			f.mu.Unlock()
+			s.transport.base = base
+			s.next = time.Now()
+			if me() != 200 || !s.graceUntil.IsZero() || time.Until(s.next) < 4*time.Minute {
+				t.Fatal("did not resume normal checks on recovery")
+			}
+			f.mu.Lock()
+			f.fault = "unavailable"
+			f.mu.Unlock()
+			s.next = time.Now().Add(-5 * time.Minute)
+			if me() != 401 || s.ctx.Err() == nil {
+				t.Fatal("allowed stale groups after grace")
+			}
+		})
 	}
 }

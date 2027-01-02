@@ -102,17 +102,31 @@ opens the app.
    `hostAliases`. Allow HTTPS egress to that listener (the destination pod
    and target port after DNAT). Preserve the issuer URL and TLS validation.
 
-Only `GET /healthz`, `GET /login`, the login start at `GET /api/auth/oidc/login`
-and its callback are public. Use the same HTTPS origin for WebSockets and
-writes. The app logs attempted operations with the user and stable subject.
-Session and refresh data stay in process memory. A restart signs everyone
-out. The browser receives a Secure, HttpOnly, SameSite=Lax session cookie.
+Only `GET /healthz`, `GET /login`, the login start at `GET /api/auth/oidc/login`,
+its callback and same-origin `POST /api/auth/logout` work without a session.
+Use the same HTTPS origin for WebSockets and writes. The app logs attempted
+operations with the user and stable subject. It omits callback query strings.
+
+The browser holds the ten-minute login state, nonce and PKCE verifier in a
+Secure, HttpOnly, SameSite=Lax cookie sealed with AES-256-GCM. The server
+keeps one counter per expiry minute and marks consumed attempts in a bitmap
+until that minute ends. Abandoned starts reserve no login slots. Session
+and refresh data stay in process memory. A restart signs everyone out and
+invalidates outstanding login cookies.
+
 The app verifies group membership at sign-in, immediately with a refresh
 grant and again every five minutes during use, including open WebSockets.
-A failed check ends the session. Sessions expire after one hour without
-HTTP activity or twelve hours total. **Sign out** posts to
-`/api/auth/logout`, ends the local session and opens Keycloak logout.
-Confirm there to end the Keycloak session as well.
+A refused grant, invalid identity or missing group ends the session immediately.
+For network errors, timeouts and HTTP 5xx, an existing session keeps its last
+verified access for up to five minutes from the scheduled check. Open sockets
+retry after 15 seconds, other requests retry on next use after that delay.
+Only a successful check resets the grace period. New sign-ins always require
+a successful check.
+
+Sessions expire after one hour without HTTP activity or twelve hours total.
+Even with `OIDC_AUTO_REDIRECT=true`, an expired tab requires a click to sign
+in again. **Sign out** also works after local expiry. It clears the local
+cookies and opens Keycloak logout. Confirm there to end the Keycloak session.
 
 ## iDRAC connection security
 

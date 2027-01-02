@@ -47,6 +47,6 @@ test('only an OIDC session challenge redirects, without retrying a write', async
 	assert.deepEqual(redirects, []);
 	headers.set('WWW-Authenticate', 'OIDC');
 	await assert.rejects(api.servers.delete('test'), /denied/);
-	assert.deepEqual(redirects, ['/login']);
+	assert.deepEqual(redirects, ['/login?expired=1']);
 	assert.equal(fetch.mock.callCount(), 2);
 });

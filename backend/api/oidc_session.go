@@ -4,18 +4,58 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gin-gonic/gin"
 )
 
 const (
 	idleLifetime = time.Hour
 	maxLifetime  = 12 * time.Hour
+	recheckGrace = 5 * time.Minute
+	recheckRetry = 15 * time.Second
 )
+
+// The token and JWKS libraries can discard the underlying network error.
+// Observe HTTP failures at the source, isolated to this session's serialized
+// check. The verifier may fetch signing keys on a separate goroutine.
+type checkTransport struct {
+	base      http.RoundTripper
+	transient atomic.Bool
+}
+
+func (t *checkTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(r)
+	if err != nil || resp.StatusCode >= 500 && resp.StatusCode < 600 {
+		t.transient.Store(true)
+	} else if resp.StatusCode == http.StatusOK {
+		resp.Body = &checkBody{resp.Body, &t.transient}
+	}
+	return resp, err
+}
+
+type checkBody struct {
+	io.ReadCloser
+	transient *atomic.Bool
+}
+
+func (b *checkBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.transient.Store(true)
+	}
+	return n, err
+}
 
 // The store mutex protects membership only. A single session serializes refresh
 // grants (including rotating refresh tokens) without blocking other users.
@@ -25,6 +65,10 @@ type oidcSession struct {
 	cancel              context.CancelFunc
 	timer               *time.Timer
 	user                User
+	client              http.Client
+	transport           checkTransport
+	verifier            *oidc.IDTokenVerifier
+	graceUntil          time.Time
 	nonce, refresh      string
 	idle, expires, next time.Time
 }
@@ -44,6 +88,8 @@ func (a *oidcAuth) createSession(c *gin.Context, s *oidcSession) bool {
 	a.sessions[key] = s
 	s.timer = time.AfterFunc(idleLifetime, func() { a.expire(key) })
 	setAuthCookie(c, sessionCookie, id, int(maxLifetime.Seconds()))
+	// Remember this browser even after the absolute session cookie expires.
+	setAuthCookie(c, redirectCookie, "signed_in", 0)
 	return true
 }
 
@@ -81,10 +127,14 @@ func (a *oidcAuth) expire(key [32]byte) {
 }
 
 func (s *oidcSession) deadline() time.Time {
-	if s.idle.Before(s.expires) {
-		return s.idle
+	end := s.expires
+	if s.idle.Before(end) {
+		end = s.idle
 	}
-	return s.expires
+	if !s.graceUntil.IsZero() && s.graceUntil.Before(end) {
+		end = s.graceUntil
+	}
+	return end
 }
 
 func (a *oidcAuth) check(key [32]byte, s *oidcSession, touch bool) (User, time.Duration, bool) {
@@ -100,6 +150,22 @@ func (a *oidcAuth) check(key [32]byte, s *oidcSession, touch bool) (User, time.D
 		valid = a.refresh(ctx, s)
 		cancel()
 		now = time.Now()
+		if valid && now.Before(s.deadline()) {
+			s.graceUntil = time.Time{}
+		} else if !valid && s.transport.transient.Load() {
+			if s.graceUntil.IsZero() {
+				// Anchor to the scheduled check. Neither retries nor activity
+				// may extend the lifetime of a stale group decision.
+				s.graceUntil = s.next.Add(recheckGrace)
+				a.mu.Lock()
+				if s.ctx.Err() == nil {
+					s.timer.Reset(time.Until(s.deadline()))
+				}
+				a.mu.Unlock()
+			}
+			s.next = now.Add(recheckRetry)
+			valid = true
+		}
 	}
 	if !valid || !now.Before(s.deadline()) || s.ctx.Err() != nil {
 		a.mu.Lock()
@@ -145,7 +211,11 @@ func (a *oidcAuth) guard(c *gin.Context) {
 	if !ok {
 		if c.FullPath() == "" && r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") &&
 			(r.URL.Path == "/" || strings.Contains(r.Header.Get("Accept"), "text/html")) {
-			c.Redirect(http.StatusSeeOther, "/login")
+			target := "/login"
+			if _, err := r.Cookie(sessionCookie); err == nil {
+				target = "/login?expired=1"
+			}
+			c.Redirect(http.StatusSeeOther, target)
 			c.Abort()
 			return
 		}
@@ -155,7 +225,7 @@ func (a *oidcAuth) guard(c *gin.Context) {
 	}
 	upgrade := len(r.Header.Values("Upgrade")) != 0
 	if upgrade || (r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions) {
-		if len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != a.cfg.PublicURL {
+		if !a.sameOrigin(r) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "same-origin request required"})
 			return
 		}
@@ -172,11 +242,30 @@ func (a *oidcAuth) guard(c *gin.Context) {
 	c.Next()
 }
 
+func (a *oidcAuth) sameOrigin(r *http.Request) bool {
+	return len(r.Header.Values("Origin")) == 1 && r.Header.Get("Origin") == a.cfg.PublicURL
+}
+
 func (a *oidcAuth) logout(c *gin.Context) {
+	if !a.sameOrigin(c.Request) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "same-origin request required"})
+		return
+	}
+	key := cookieKey(c, sessionCookie)
 	a.mu.Lock()
-	a.removeLocked(cookieKey(c, sessionCookie))
-	delete(a.flows, cookieKey(c, flowCookie))
+	s := a.sessions[key]
+	a.removeLocked(key)
 	a.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		user := s.user
+		s.mu.Unlock()
+		c.Set(ctxUserKey, &user)
+		auditRequest(c)
+	}
+	if flow, ok := a.openFlow(c.Request); ok {
+		a.consume(flow)
+	}
 	// Other tabs may discover the closed session before Keycloak has
 	// finished logout. Prevent them from silently signing back in.
 	setAuthCookie(c, redirectCookie, "1", 60)

@@ -76,8 +76,9 @@ func newRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 		r.GET("/login", auth.login)
 		r.GET("/api/auth/oidc/login", auth.start)
 		r.GET(callbackPath, auth.callback)
-		r.Use(auth.guard, auditRequest)
+		// Sign out at Keycloak even if the local session is already gone.
 		r.POST("/api/auth/logout", auth.logout)
+		r.Use(auth.guard, auditRequest)
 	}
 	api := r.Group("/api/v1")
 	if auth == nil {

@@ -59,6 +59,12 @@
   can belong to a later incident while older mail is still queued. Replay
   only resets already reached by `backend/notifier/notifier.go` at runtime.
 
+- **Keep session expiry out of automatic OIDC sign-in.** A closed WebSocket triggers
+  a background identity check in `frontend/src/lib/websocket.ts`. If its 401 goes
+  to a fresh login, an active Keycloak session silently restores admin access.
+  Keep the expired page interactive and same-origin logout reachable after expiry
+  in `backend/api/router.go`.
+
 ## Working style here
 
 - The user is a system engineer and relies on the harness to self-verify. Before "done": build/run
