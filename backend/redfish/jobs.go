@@ -3,6 +3,7 @@ package redfish
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -201,11 +202,11 @@ func (c *Client) ConfirmJobAbsent(location string) error {
 }
 
 func (c *Client) DeleteJob(location string, terminal bool) error {
-	path, err := c.jobPathFromLocation(location)
+	resource, err := c.jobPathFromLocation(location)
 	if err != nil {
 		return err
 	}
-	resp, err := c.withoutJobRedirects().delete(path)
+	resp, err := c.deleteJobQueue(path.Base(resource))
 	if err != nil {
 		var network *net.OpError
 		var timeout net.Error
@@ -229,12 +230,17 @@ func (c *Client) DeleteJob(location string, terminal bool) error {
 	return nil
 }
 
-func (c *Client) ClearJobQueue() error {
-	body := bytes.NewBufferString(`{"JobID":"JID_CLEARALL"}`)
-	resp, err := c.post(
+// Dell uses the same action for a validated single ID and the queue-wide command.
+func (c *Client) deleteJobQueue(id string) (*http.Response, error) {
+	body, _ := json.Marshal(map[string]string{"JobID": id})
+	return c.withoutJobRedirects().post(
 		"/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue",
-		body, "application/json",
+		bytes.NewReader(body), "application/json",
 	)
+}
+
+func (c *Client) ClearJobQueue() error {
+	resp, err := c.deleteJobQueue("JID_CLEARALL")
 	if err != nil {
 		return err
 	}

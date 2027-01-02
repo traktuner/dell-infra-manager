@@ -131,18 +131,24 @@ func TestDeleteJobsKeepsLocalRecordUntilIDRACAccepts(t *testing.T) {
 	remoteStatus.Store(http.StatusBadGateway)
 	var deletes, clears atomic.Int32
 	idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodDelete && r.URL.Path == "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_fixture":
+		if r.Method != http.MethodPost || r.URL.Path != "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 1 {
+			t.Errorf("expected a single JobID: %v, %v", body, err)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		switch body["JobID"] {
+		case "JID_fixture":
 			deletes.Add(1)
-		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue":
-			var body map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 1 || body["JobID"] != "JID_CLEARALL" {
-				t.Error("queue clear did not request the documented job action")
-				http.Error(w, "unexpected request", http.StatusBadRequest)
-				return
-			}
+		case "JID_CLEARALL":
 			clears.Add(1)
 		default:
+			t.Errorf("wrong target %v", body)
 			http.NotFound(w, r)
 			return
 		}

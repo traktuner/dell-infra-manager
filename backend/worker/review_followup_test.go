@@ -695,6 +695,21 @@ func TestRecoveryAndAlertResetCommitTogether(t *testing.T) {
 	}
 }
 
+func TestCriticalAlertSurvivesPersistentResetFailure(t *testing.T) {
+	pool, sent := smtpPool(t, false)
+	workerExec(t, pool, `CREATE TRIGGER fail_reset BEFORE DELETE ON notification_resets
+		WHEN OLD.event='health_critical' BEGIN SELECT RAISE(ABORT,'persistent failure'); END`)
+	client, health := alertRedfish(t)
+	var state systemPollState
+	for _, value := range []string{"Critical", "OK", "Critical"} {
+		health.Store(value)
+		pool.pollSystem(t.Context(), client, "test", "fixture", &state)
+	}
+	if got := flushAlerts(t, pool, sent); got != "CRITICAL CRITICAL" {
+		t.Fatalf("expected mail for both incidents despite failed reset, got %q", got)
+	}
+}
+
 func TestTransientResetFailureDoesNotSuppressNextIncident(t *testing.T) {
 	pool, sent := smtpPool(t, false)
 	client, health := alertRedfish(t)

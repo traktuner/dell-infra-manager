@@ -257,7 +257,7 @@ func TestActiveDeleteRequiresSingleSnapshotAfter404(t *testing.T) {
 		t.Run(tc.state+tc.page, func(t *testing.T) {
 			var reads atomic.Int32
 			idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodDelete {
+				if r.Method == http.MethodPost {
 					w.WriteHeader(404)
 					return
 				}
@@ -383,19 +383,21 @@ func TestDeleteLiveJobRequiresExplicitConfirmationAndCurrentState(t *testing.T) 
 	var status atomic.Int32
 	status.Store(502)
 	idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_external" {
-			t.Errorf("wrong target %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		switch r.Method {
-		case "GET":
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_external":
 			fmt.Fprint(w, `{"Id":"JID_external","JobState":"New"}`)
-		case "DELETE":
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 1 || body["JobID"] != "JID_external" {
+				t.Errorf("wrong job action payload: %v, %v", body, err)
+				http.Error(w, "wrong target", 400)
+				return
+			}
 			deletes.Add(1)
 			w.WriteHeader(int(status.Load()))
 		default:
-			t.Error(r.Method)
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
 		}
 	}))
 	defer idrac.Close()
@@ -413,12 +415,13 @@ func TestDeleteLiveJobRequiresExplicitConfirmationAndCurrentState(t *testing.T) 
 	remove("JID_external", `{"state":"New"}`, 400)
 	remove("JID_external", `{"confirm_delete":true,"state":"Scheduled"}`, 409)
 	remove("JID_CLEARALL", confirmed, 400)
+	remove("jid_clearall_force", confirmed, 400)
 	remove("..", confirmed, 400)
 	if deletes.Load() != 0 {
 		t.Fatal("unconfirmed deletion")
 	}
 	remove("JID_external", confirmed, 502)
-	status.Store(204)
+	status.Store(200)
 	remove("JID_external", confirmed, 204)
 	var count int
 	if err := db.Get(&count, "SELECT COUNT(*) FROM jobs"); err != nil || count != 1 || deletes.Load() != 2 {

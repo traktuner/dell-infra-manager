@@ -69,14 +69,17 @@ func (n *Notifier) Run(ctx context.Context) {
 			if reset, ok := failed[k]; ok {
 				if err := n.clearDedup(ctx, reset); err != nil {
 					log.Printf("notifier: clear %s cooldown before next alert: %v", msg.event, err)
-					continue
+				} else {
+					delete(failed, k)
 				}
-				delete(failed, k)
 			}
 			if msg.resetID != "" {
 				continue
 			}
-			n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body)
+			// A failed reset leaves the previous incident's suppression in
+			// place. Prefer duplicate mail while retrying it to a lost alert.
+			_, resetPending := failed[k]
+			n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body, resetPending)
 		}
 	}
 }
@@ -164,10 +167,10 @@ func (n *Notifier) SaveSettings(in *models.NotificationSettings, plainPassword s
 // per-event toggle is on. serverID can be empty for non-server-scoped events
 // ("firmware_updates" digest); dedup key falls back to "_global".
 func (n *Notifier) Send(event, serverID, subject, body string) {
-	n.send(context.Background(), event, serverID, subject, body)
+	n.send(context.Background(), event, serverID, subject, body, false)
 }
 
-func (n *Notifier) send(ctx context.Context, event, serverID, subject, body string) {
+func (n *Notifier) send(ctx context.Context, event, serverID, subject, body string, skipDedup bool) {
 	settings, err := n.LoadSettings()
 	if err != nil || !settings.Enabled || settings.SMTPHost == "" {
 		return
@@ -179,7 +182,7 @@ func (n *Notifier) send(ctx context.Context, event, serverID, subject, body stri
 	if dedupKey == "" {
 		dedupKey = "_global"
 	}
-	if n.recentlySent(dedupKey, event) {
+	if !skipDedup && n.recentlySent(dedupKey, event) {
 		return
 	}
 

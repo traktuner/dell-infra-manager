@@ -51,7 +51,7 @@ func TestMutationRequiresSingleCompleteQueueResponse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodDelete {
+				if r.Method == http.MethodPost {
 					w.WriteHeader(404)
 					return
 				}

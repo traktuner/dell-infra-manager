@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -41,6 +42,15 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 		 VALUES ('dismissed','old','firmware_update','failed','{"catalog_path":"old/bios.exe"}',
 		 'Upload outcome unknown. Dismissed locally. The iDRAC queue was not changed.')`,
 		`INSERT INTO jobs (id, server_id, type, status, idrac_job_id) VALUES ('job','old','firmware_update','running','JID_staged')`,
+		`INSERT INTO jobs (id, server_id, type, status, payload, result) VALUES
+		 ('gateway','old','firmware_update','failed','{"catalog_path":"old/gateway.exe"}','upload firmware: upload failed (502): Bad Gateway'),
+		 ('timeout','old','firmware_update','failed','{"catalog_path":"timeout.exe"}','upload firmware: upload failed (408): Request Timeout'),
+		 ('lost','old','firmware_update','failed','{"catalog_path":"lost.exe"}','upload firmware: Post "https://fixture.invalid": EOF'),
+		 ('missing','old','firmware_update','failed','{"catalog_path":"missing.exe"}','upload firmware: no Location header in firmware upload response'),
+		 ('stopped','old','firmware_update','failed','{"catalog_path":"stopped.exe"}','appliance stopped while this firmware job was running; inspect the iDRAC job queue before retrying'),
+		 ('running','old','firmware_update','running','{"catalog_path":"running.exe"}',NULL),
+		 ('download','old','firmware_update','failed','{"catalog_path":"download.exe"}','download DUP: download failed: 502'),
+		 ('rejected','old','firmware_update','failed','{"catalog_path":"rejected.exe"}','upload firmware: upload failed (400): Bad Request')`,
 	} {
 		if _, err := legacy.Exec(query); err != nil {
 			t.Fatal(err)
@@ -83,6 +93,18 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 	var previous string
 	if err := db.Get(&previous, "SELECT job_id FROM firmware_retries WHERE server_id='old' AND catalog_path='old/bios.exe'"); err != nil || previous != "dismissed" {
 		t.Fatalf("legacy dismissal lost: %q, %v", previous, err)
+	}
+	for _, id := range []string{"gateway", "timeout", "lost", "missing", "stopped", "running"} {
+		var required *FirmwareRetryRequired
+		err := CheckFirmwareRetry(t.Context(), db, "old", id+".exe", "")
+		if !errors.As(err, &required) || required.JobID != id {
+			t.Errorf("%s: expected confirmation for legacy attempt, got %v", id, err)
+		}
+	}
+	for _, id := range []string{"download", "rejected"} {
+		if err := CheckFirmwareRetry(t.Context(), db, "old", id+".exe", ""); err != nil {
+			t.Errorf("%s: unexpected confirmation: %v", id, err)
+		}
 	}
 	var tlsVerify bool
 	if err := db.Get(&tlsVerify, `SELECT tls_verify FROM servers WHERE id='old'`); err != nil || tlsVerify {
