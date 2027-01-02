@@ -89,6 +89,8 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 		return
 	}
 	defer sshClient.Close()
+	stop := context.AfterFunc(ctx, func() { _ = sshClient.Close() })
+	defer stop()
 
 	session, err := sshClient.NewSession()
 	if err != nil {

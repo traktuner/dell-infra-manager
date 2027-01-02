@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"io/fs"
 	"net/http"
 
@@ -10,9 +11,39 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, staticFiles fs.FS) *gin.Engine {
+func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, staticFiles fs.FS) (*gin.Engine, error) {
+	router, _, err := newRouter(db, hub, cfg, n, staticFiles, nil)
+	return router, err
+}
+
+func newRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, staticFiles fs.FS, transport http.RoundTripper) (*gin.Engine, *oidcAuth, error) {
+	var auth *oidcAuth
+	if cfg.Auth.OIDC != nil {
+		if cfg.Auth.Enabled {
+			return nil, nil, errors.New("cannot combine OIDC and proxy authentication")
+		}
+		var err error
+		auth, err = newOIDC(cfg.Auth.OIDC, transport)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	r := gin.New()
-	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}))
+	if auth == nil {
+		r.Use(gin.Recovery())
+	} else {
+		// Avoid debug recovery dumps with cookies and callback query strings.
+		r.Use(gin.RecoveryWithWriter(nil))
+		r.RedirectTrailingSlash = false
+		r.Use(func(c *gin.Context) {
+			c.Header("Cache-Control", "no-store")
+			// Preserve Origin for same-origin form POSTs (logout).
+			c.Header("Referrer-Policy", "same-origin")
+			c.Header("X-Frame-Options", "DENY")
+			c.Next()
+		})
+	}
 	originProtection := http.NewCrossOriginProtection()
 	r.Use(func(c *gin.Context) {
 		if err := originProtection.Check(c.Request); err != nil {
@@ -35,12 +66,24 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 	settings := NewSettingsHandler(n)
 	appliance := NewApplianceHandler(db, cfg.Server.Port)
 
-	// The appliance health endpoint stays outside proxy authentication so the
+	// The appliance health endpoint stays outside authentication so the
 	// local OpenRC updater and container health checks can verify the new binary.
 	r.GET("/healthz", Health)
 
+	// Register only public endpoints above this boundary. In OIDC mode it
+	// covers every subsequent route and the SPA fallback, including downloads.
+	if auth != nil {
+		r.GET("/login", auth.login)
+		r.GET("/api/auth/oidc/login", auth.start)
+		r.GET(callbackPath, auth.callback)
+		// Sign out at Keycloak even if the local session is already gone.
+		r.POST("/api/auth/logout", auth.logout)
+		r.Use(auth.guard, auditRequest)
+	}
 	api := r.Group("/api/v1")
-	api.Use(AuthMiddleware(cfg.Auth))
+	if auth == nil {
+		api.Use(AuthMiddleware(cfg.Auth), auditRequest)
+	}
 	{
 		api.GET("/me", MeHandler(cfg.Auth))
 		// Server CRUD
@@ -96,8 +139,8 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 		// Console: SSH/SOL (fallback)
 		api.GET("/servers/:id/console", console.Connect)
 		hostKey := api.Group("/servers/:id/console/host-key", func(c *gin.Context) {
-			if !cfg.Auth.Enabled {
-				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "SSH host key management requires proxy authentication. See the README for manual recovery."})
+			if !cfg.Auth.Authenticated() {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "SSH host key management requires OIDC or proxy authentication. See the README for manual recovery."})
 				return
 			}
 			c.Next()
@@ -129,13 +172,17 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 	}
 
 	// WebSocket
-	r.GET("/ws", AuthMiddleware(cfg.Auth), hub.HandleWS)
+	if auth == nil {
+		r.GET("/ws", AuthMiddleware(cfg.Auth), auditRequest, hub.HandleWS)
+	} else {
+		r.GET("/ws", hub.HandleWS)
+	}
 
 	// Serve embedded SvelteKit SPA — static assets directly, unknown paths → index.html
 	sub, _ := fs.Sub(staticFiles, "frontend/dist")
 	r.NoRoute(spaHandler(sub))
 
-	return r
+	return r, auth, nil
 }
 
 func spaHandler(fsys fs.FS) gin.HandlerFunc {
