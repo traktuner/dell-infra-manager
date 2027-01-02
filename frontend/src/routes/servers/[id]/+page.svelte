@@ -286,6 +286,7 @@
 		const unsub2 = wsManager.on('job_update', (e: WSEvent) => {
 			if (e.server_id === id) {
 				api.jobs.forServer(id).then((j) => (localJobs = j ?? []));
+				if (e.data.local_only) return;
 				if (tab === 'jobs') loadIdracJobs();
 				if (tab === 'bios' && e.data.finished) loadBios();
 			}

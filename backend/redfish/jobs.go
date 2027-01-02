@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"sort"
+	"strings"
 )
 
 type IDRACJob struct {
@@ -31,47 +32,75 @@ type jobsCollection struct {
 	NextLink string     `json:"Members@odata.nextLink"`
 }
 
-// GetJobs fetches all iDRAC jobs in a single Redfish call using $expand=*,
-// which inlines each Job's full payload into the collection response.
-// This avoids the N+1 fan-out we'd otherwise need to dereference Members refs.
+// GetJobs shows the same complete queue used for upload and deletion checks.
 func (c *Client) GetJobs() ([]IDRACJob, error) {
-	col, err := c.getJobsCollection()
+	jobs, err := c.GetCompleteJobQueue()
 	if err != nil {
 		return nil, err
 	}
-	// Most-recently-started first. iDRAC sometimes uses "TIME_NA" as a placeholder
-	// for not-yet-started jobs — those sort last naturally with string compare.
-	sort.Slice(col.Members, func(i, j int) bool {
-		return col.Members[i].StartTime > col.Members[j].StartTime
-	})
-	if col.Members == nil {
-		col.Members = []IDRACJob{}
-	}
-	return col.Members, nil
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].StartTime > jobs[j].StartTime })
+	return jobs, nil
 }
 
-// GetCompleteJobQueue provides a snapshot for comparing job IDs across a
-// firmware upload. Partial or unexpanded collections cannot prove a job is new.
+// GetCompleteJobQueue fails closed on partial, unexpanded or inconsistent pages.
+// Only follow continuations for this manager's own Jobs collection.
 func (c *Client) GetCompleteJobQueue() ([]IDRACJob, error) {
-	col, err := c.getJobsCollection()
+	const collection = "/Managers/iDRAC.Embedded.1/Jobs"
+	base, err := url.Parse(c.baseURL + collection)
 	if err != nil {
 		return nil, err
 	}
-	if col.Members == nil || col.NextLink != "" || (col.Count != nil && *col.Count != len(col.Members)) {
+	ctx, cancel := context.WithTimeout(c.requestContext(), requestTimeout)
+	defer cancel()
+	client := c.WithContext(ctx)
+	httpClient := *c.httpClient
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.httpClient = &httpClient
+
+	jobs := []IDRACJob{}
+	ids := make(map[string]bool)
+	seen := make(map[string]bool)
+	var count *int
+	page := collection + "?$expand=*($levels=1)"
+	for {
+		if seen[page] || len(seen) >= 256 {
+			return nil, errors.New("invalid or excessive iDRAC job pagination")
+		}
+		seen[page] = true
+		var col jobsCollection
+		if err := client.get(page, &col); err != nil {
+			return nil, err
+		}
+		if col.Members == nil {
+			return nil, errors.New("missing iDRAC job list")
+		}
+		if col.Count != nil {
+			if count != nil && *count != *col.Count {
+				return nil, errors.New("iDRAC job count changed during pagination")
+			}
+			count = col.Count
+		}
+		for _, job := range col.Members {
+			if strings.TrimSpace(job.ID) == "" || ids[job.ID] {
+				return nil, errors.New("missing or duplicate iDRAC job ID")
+			}
+			ids[job.ID] = true
+			jobs = append(jobs, job)
+		}
+		if col.NextLink == "" {
+			break
+		}
+		next, err := base.Parse(col.NextLink)
+		if err != nil || next.Scheme != base.Scheme || next.Host != base.Host || next.User != nil || next.Fragment != "" ||
+			strings.TrimSuffix(next.Path, "/") != base.Path || next.RawQuery == "" {
+			return nil, errors.New("unexpected iDRAC job continuation")
+		}
+		page = collection + "?" + next.RawQuery
+	}
+	if count != nil && *count != len(jobs) {
 		return nil, errors.New("iDRAC returned an incomplete job queue")
 	}
-	for _, job := range col.Members {
-		if job.ID == "" {
-			return nil, errors.New("iDRAC did not return expanded jobs")
-		}
-	}
-	return col.Members, nil
-}
-
-func (c *Client) getJobsCollection() (jobsCollection, error) {
-	var col jobsCollection
-	err := c.get("/Managers/iDRAC.Embedded.1/Jobs?$expand=*($levels=1)", &col)
-	return col, err
+	return jobs, nil
 }
 
 var (
@@ -109,7 +138,7 @@ func (c *Client) GetJob(location string) (*IDRACJob, error) {
 	return &j, nil
 }
 
-func (c *Client) DeleteJob(location string) error {
+func (c *Client) DeleteJob(location string, terminal bool) error {
 	path, err := jobPathFromLocation(location)
 	if err != nil {
 		return err
@@ -125,7 +154,22 @@ func (c *Client) DeleteJob(location string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+	if resp.StatusCode == http.StatusNotFound {
+		if terminal {
+			return nil
+		}
+		jobs, err := c.GetCompleteJobQueue()
+		if err != nil {
+			return fmt.Errorf("cannot confirm job removal: %w", err)
+		}
+		for _, job := range jobs {
+			if path == jobPath+url.PathEscape(job.ID) {
+				return errors.New("iDRAC still lists this job")
+			}
+		}
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("delete job was not confirmed (%d): %s", resp.StatusCode, string(b))
 	}

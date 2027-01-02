@@ -229,9 +229,10 @@ func (p *Pool) pollAndCache(serverID, name, kind, column string, fetch func() (a
 const offlineAfterFailures = 3
 
 type systemPollState struct {
-	failures int
-	health   string
-	hardware *redfish.SystemInfo
+	failures     int
+	offlineAlert bool
+	health       string
+	hardware     *redfish.SystemInfo
 }
 
 func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID, name string, state *systemPollState) {
@@ -243,16 +244,26 @@ func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID,
 	if err != nil {
 		state.failures++
 		log.Printf("poller[%s] system error: %v", name, err)
-		if state.failures < offlineAfterFailures || prevStatus == "offline" {
+		if state.failures < offlineAfterFailures {
 			return
 		}
-		if _, err := p.db.ExecContext(ctx, `INSERT INTO server_cache (server_id, status) VALUES (?, 'offline')
-			ON CONFLICT(server_id) DO UPDATE SET status='offline'`, serverID); err != nil {
-			log.Printf("poller[%s] cache offline state: %v", name, err)
-			return
+		if prevStatus != "offline" {
+			if _, err := p.db.ExecContext(ctx, `INSERT INTO server_cache (server_id, status) VALUES (?, 'offline')
+				ON CONFLICT(server_id) DO UPDATE SET status='offline'`, serverID); err != nil {
+				log.Printf("poller[%s] cache offline state: %v", name, err)
+				return
+			}
+			p.hub.Emit("server_status", serverID, map[string]string{"status": "offline"})
+			state.offlineAlert = prevStatus == "online"
+		} else if state.failures == offlineAfterFailures {
+			// A restarted worker must retry an outage, but a server that
+			// has never been online has not transitioned to offline.
+			if err := p.db.GetContext(ctx, &state.offlineAlert, "SELECT last_seen IS NOT NULL FROM server_cache WHERE server_id=?", serverID); err != nil {
+				log.Printf("poller[%s] load outage history: %v", name, err)
+				return
+			}
 		}
-		p.hub.Emit("server_status", serverID, map[string]string{"status": "offline"})
-		if prevStatus == "online" {
+		if state.offlineAlert {
 			p.notif.SendAsync("server_offline", serverID,
 				fmt.Sprintf("[Dell iDRAC Manager] %s is OFFLINE", name),
 				fmt.Sprintf("Server %q became unreachable.\n\nLast error: %v\n\nThe server may be powered off, the network connection may be down, or the iDRAC interface may be unreachable.", name, err))
@@ -260,6 +271,7 @@ func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID,
 		return
 	}
 	state.failures = 0
+	state.offlineAlert = false
 
 	if state.hardware == nil {
 		if client.ReadSystemHardware(sys) {
@@ -292,8 +304,8 @@ func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID,
 		p.notif.SendAsync("health_critical", serverID,
 			fmt.Sprintf("[Dell iDRAC Manager] %s health: CRITICAL", name),
 			fmt.Sprintf("Server %q reports overall health = Critical.\n\nCheck the server's hardware sensors, drives, and power supplies via the dashboard or iDRAC web UI.", name))
-	case "OK":
-		if state.health != "OK" {
+	case "OK", "Warning":
+		if state.health != sys.Status.Health {
 			p.notif.ClearDedup(ctx, "health_critical", serverID)
 		}
 	}

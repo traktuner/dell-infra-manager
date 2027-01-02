@@ -65,7 +65,8 @@ func Load() *Config {
 	v.AddConfigPath("/data")
 	v.AddConfigPath(".")
 
-	v.SetEnvKeyReplacer(strings.NewReplacer("SERVER.PORT", "DELL_INFRA_MANAGER_SERVER_PORT", ".", "_"))
+	// Keep both port variables out of AutomaticEnv until validated below.
+	v.SetEnvKeyReplacer(strings.NewReplacer("SERVER.PORT", "", ".", "_"))
 	v.AutomaticEnv()
 
 	setDefaults(v)
@@ -79,12 +80,11 @@ func Load() *Config {
 		log.Fatalf("failed to unmarshal config: %v", err)
 	}
 	// Kubernetes injects SERVER_PORT=tcp://... for a Service named "server".
-	// Keep accepting a legacy numeric override without treating service links as ports.
-	if os.Getenv("DELL_INFRA_MANAGER_SERVER_PORT") == "" {
-		if port := os.Getenv("SERVER_PORT"); port != "" {
-			if _, err := strconv.ParseUint(port, 10, 16); err == nil {
-				cfg.Server.Port = port
-			}
+	for _, key := range []string{"DELL_INFRA_MANAGER_SERVER_PORT", "SERVER_PORT"} {
+		port := os.Getenv(key)
+		if _, err := strconv.ParseUint(port, 10, 16); err == nil {
+			cfg.Server.Port = port
+			break
 		}
 	}
 	return &cfg

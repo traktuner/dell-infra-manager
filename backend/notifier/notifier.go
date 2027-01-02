@@ -5,9 +5,10 @@
 //   - "server_offline"     → server became unreachable
 //   - "health_critical"    → hardware health flipped to Critical
 //   - "job_failed"         → an iDRAC job ended with state Failed
+//   - "firmware_uncertain" → upload could not be confirmed
 //   - "firmware_updates"   → new firmware versions available (digest, daily)
 //
-// Alerts have a cooldown. Recovery clears the cooldown for offline and critical health alerts.
+// Delivered offline and critical alerts remain suppressed until recovery.
 package notifier
 
 import (
@@ -199,7 +200,7 @@ func (n *Notifier) eventEnabled(s *models.NotificationSettings, event string) bo
 		return s.OnServerOffline
 	case "health_critical":
 		return s.OnHealthCritical
-	case "job_failed":
+	case "job_failed", "firmware_uncertain":
 		return s.OnJobFailed
 	case "firmware_updates":
 		return s.OnFirmwareUpdates
@@ -215,7 +216,7 @@ func (n *Notifier) recentlySent(serverID, event string) bool {
 	if err != nil {
 		return false
 	}
-	return time.Since(sentAt) < DedupCooldown
+	return event == "server_offline" || event == "health_critical" || time.Since(sentAt) < DedupCooldown
 }
 
 func (n *Notifier) markSent(serverID, event string) {

@@ -106,6 +106,7 @@ export interface Job {
 	payload: string;
 	result: string | null;
 	idrac_job_id: string | null;
+	outcome_unknown: boolean;
 	created_at: string;
 	started_at: string | null;
 	finished_at: string | null;

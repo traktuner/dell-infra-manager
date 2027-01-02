@@ -57,12 +57,47 @@ current fingerprints. Verify the current fingerprint directly on your iDRAC,
 then select **Forget old key and trust verified key** to replace the saved key
 and reconnect.
 
+With proxy authentication disabled, the web console cannot inspect or replace
+SSH host keys. For a legitimate change, use this manual recovery procedure.
+
+1. Verify the new SHA256 fingerprint and key type directly on the intended
+   iDRAC through a trusted channel. Stop if you cannot verify the change.
+2. Stop the manager and back up its SQLite database (default
+   `/data/database.sqlite`). Open the database with SQLite and identify the
+   exact saved entry with
+   `SELECT server_id, host, fingerprint, key_type FROM console_host_keys;`.
+3. Replace only the matching pin. Substitute the verified values and the
+   exact saved server ID, host including port, and old fingerprint below.
+   Check that exactly one row changed before committing. Otherwise roll back.
+
+   ```sql
+   BEGIN;
+   UPDATE console_host_keys
+      SET fingerprint = '<verified SHA256 fingerprint>', key_type = '<verified key type>'
+    WHERE server_id = '<server ID>' AND host = '<saved host:port>'
+      AND fingerprint = '<old SHA256 fingerprint>';
+   SELECT changes();
+   ```
+
+4. Run `COMMIT;` for one changed row or `ROLLBACK;` otherwise. Restart the
+   manager and reconnect. If the key still differs, verify it again before
+   making another change.
+
 ## Firmware uploads
 
-If iDRAC loses the upload response, the job stays running while the appliance
-checks the iDRAC job queue. The appliance waits for a new job it can identify
-before staging another firmware update for that server. If the job cannot be
-identified, inspect the iDRAC queue before clearing it or retrying the update.
+Before uploading, the manager reads every page of the iDRAC job queue. If
+that fails, the job fails locally without uploading. A lost response or a
+restart during upload can leave the outcome unknown. The manager pauses
+further uploads for that server and sends one alert if job alerts are enabled.
+For five minutes from upload start it can link a single matching new iDRAC
+job. After that, automatic matching stops. It never retries the upload.
+
+Inspect the iDRAC queue and confirm that it is safe to resume uploads.
+In **Jobs**, choose **Dismiss locally** and confirm. This marks the local
+record as failed and allows queued uploads to start. Dismissal does not
+contact iDRAC, clear its queue or cancel any remote update. The API requires
+`POST /api/v1/servers/{id}/jobs/{jid}/dismiss` with
+`{"confirm_local_only":true}`. A job already linked to iDRAC cannot be dismissed.
 
 ## Build from source
 

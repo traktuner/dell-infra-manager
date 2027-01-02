@@ -57,6 +57,18 @@ func (p *Pool) recoverInterruptedFirmwareJobs() {
 	if rows, _ := result.RowsAffected(); rows > 0 {
 		log.Printf("marked %d interrupted firmware job(s) as failed", rows)
 	}
+
+	// A crash can leave a journal even if no bytes reached iDRAC. Provide a
+	// local recovery path immediately, even when the server is unreachable.
+	var pending []models.Job
+	if err := p.db.Select(&pending, `SELECT j.* FROM jobs j JOIN firmware_uploads u ON u.job_id=j.id
+		WHERE j.status='running' AND j.idrac_job_id IS NULL AND j.result IS NULL`); err != nil {
+		log.Printf("load interrupted uploads: %v", err)
+		return
+	}
+	for _, job := range pending {
+		p.markUploadUncertain(context.Background(), job)
+	}
 }
 
 func (p *Pool) processNextFirmwareJob(ctx context.Context) {
@@ -122,7 +134,11 @@ func (p *Pool) executeFirmwareJob(ctx context.Context, job models.Job) {
 	p.stageFirmware(ctx, client, job, payload, filename, dupFile, size)
 }
 
-const uncertainFirmwareUpload = "Firmware upload outcome unknown; checking the iDRAC job queue before another upload."
+const uncertainFirmwareUpload = "Firmware upload outcome unknown. Further uploads are paused for this server. Check the iDRAC queue before dismissing locally."
+
+// Only infer a match close to the upload. A later update of the same
+// component could belong to another administrator. A direct Location is authoritative.
+const firmwareMatchWindow = 5 * time.Minute
 
 func (p *Pool) stageFirmware(ctx context.Context, client *redfish.Client, job models.Job, payload models.FirmwareUpdatePayload, filename string, data io.Reader, size int64) {
 	client = client.WithContext(ctx)
@@ -130,21 +146,21 @@ func (p *Pool) stageFirmware(ctx context.Context, client *redfish.Client, job mo
 	if ctx.Err() != nil {
 		return
 	}
-	var previous map[string]bool
 	if err != nil {
-		log.Printf("firmware job[%s] could not snapshot the iDRAC job queue: %v", job.ID, err)
-	} else {
-		previous = make(map[string]bool, len(queue))
-		for _, remote := range queue {
-			previous[remote.ID] = true
-		}
+		p.failJob(job, "Firmware was not uploaded. Could not read the complete iDRAC job queue: "+err.Error())
+		return
+	}
+	previous := make(map[string]bool, len(queue))
+	for _, remote := range queue {
+		previous[remote.ID] = true
 	}
 
 	// Persist the pre-upload snapshot before any bytes are sent. The journal
 	// survives a lost response and a restart without retrying the upload.
 	snapshot, _ := json.Marshal(previous)
-	if _, err := p.db.ExecContext(ctx, `INSERT INTO firmware_uploads (job_id, previous_job_ids) VALUES (?, ?)`,
-		job.ID, string(snapshot)); err != nil {
+	started := time.Now().Unix()
+	if _, err := p.db.ExecContext(ctx, `INSERT INTO firmware_uploads (job_id, previous_job_ids, upload_started) VALUES (?, ?, ?)`,
+		job.ID, string(snapshot), started); err != nil {
 		if ctx.Err() == nil {
 			p.failJob(job, "save firmware upload snapshot: "+err.Error())
 		}
@@ -167,7 +183,9 @@ func (p *Pool) stageFirmware(ctx context.Context, client *redfish.Client, job mo
 	}
 	if errors.Is(err, redfish.ErrFirmwareUploadUnknown) {
 		log.Printf("firmware job[%s]: %v", job.ID, err)
-		p.reconcileFirmwareUpload(ctx, client, job, payload, previous)
+		if !p.matchFirmwareUpload(ctx, client, job, payload, previous, started) {
+			p.markUploadUncertain(ctx, job)
+		}
 		return
 	}
 	p.failJob(job, "upload firmware: "+err.Error())
@@ -185,11 +203,18 @@ func (p *Pool) recoverPendingFirmwareUpload(ctx context.Context, client *redfish
 	var pending struct {
 		models.Job
 		Snapshot string `db:"previous_job_ids"`
+		Started  int64  `db:"upload_started"`
 	}
-	if err := p.db.GetContext(ctx, &pending, `SELECT j.*, u.previous_job_ids
+	if err := p.db.GetContext(ctx, &pending, `SELECT j.*, u.previous_job_ids, u.upload_started
 		FROM jobs j JOIN firmware_uploads u ON u.job_id=j.id
 		WHERE j.server_id=? AND j.status='running' AND j.idrac_job_id IS NULL
 		ORDER BY j.created_at LIMIT 1`, serverID); err != nil {
+		return
+	}
+	if pending.Result == nil {
+		p.markUploadUncertain(ctx, pending.Job)
+	}
+	if !withinMatchWindow(pending.Started) {
 		return
 	}
 	var payload models.FirmwareUpdatePayload
@@ -202,24 +227,40 @@ func (p *Pool) recoverPendingFirmwareUpload(ctx context.Context, client *redfish
 		log.Printf("firmware job[%s] recover upload payload: %v", pending.ID, err)
 		return
 	}
-	p.reconcileFirmwareUpload(ctx, client, pending.Job, payload, previous)
+	p.matchFirmwareUpload(ctx, client, pending.Job, payload, previous, pending.Started)
 }
 
-func (p *Pool) reconcileFirmwareUpload(ctx context.Context, client *redfish.Client, job models.Job, payload models.FirmwareUpdatePayload, previous map[string]bool) {
-	queue, err := client.GetCompleteJobQueue()
-	if err == nil && previous != nil {
-		if id := findUploadedFirmwareJob(payload, previous, queue); id != "" {
-			p.trackFirmwareJob(ctx, job, id)
-			return
-		}
+func withinMatchWindow(started int64) bool {
+	age := time.Since(time.Unix(started, 0))
+	return age >= 0 && age < firmwareMatchWindow
+}
+
+func (p *Pool) matchFirmwareUpload(ctx context.Context, client *redfish.Client, job models.Job, payload models.FirmwareUpdatePayload, previous map[string]bool, started int64) bool {
+	if previous == nil || !withinMatchWindow(started) {
+		return false
 	}
+	queue, err := client.GetCompleteJobQueue()
+	if err != nil || !withinMatchWindow(started) {
+		return false
+	}
+	id := findUploadedFirmwareJob(payload, previous, queue)
+	if id == "" {
+		return false
+	}
+	return p.trackFirmwareJob(ctx, job, id)
+}
+
+func (p *Pool) markUploadUncertain(ctx context.Context, job models.Job) {
 	res, err := p.db.ExecContext(ctx, `UPDATE jobs SET result=? WHERE id=? AND status='running'
-		AND idrac_job_id IS NULL AND (result IS NULL OR result<>?)`, uncertainFirmwareUpload, job.ID, uncertainFirmwareUpload)
+		AND type='firmware_update' AND idrac_job_id IS NULL AND result IS NULL
+		AND EXISTS (SELECT 1 FROM firmware_uploads WHERE job_id=jobs.id)`, uncertainFirmwareUpload, job.ID)
 	if err != nil {
 		log.Printf("firmware job[%s] record uncertain upload: %v", job.ID, err)
 		return
 	}
 	if count, _ := res.RowsAffected(); count == 1 {
+		p.notif.SendAsync("firmware_uncertain", job.ID, "[Dell iDRAC Manager] Firmware upload outcome unknown",
+			fmt.Sprintf("Firmware job %s for server %s. %s", job.ID, job.ServerID, uncertainFirmwareUpload))
 		p.hub.Emit("job_update", job.ServerID, map[string]any{
 			"job_id": job.ID, "status": "running", "percent": 40, "outcome_unknown": true,
 		})
@@ -250,15 +291,15 @@ func findUploadedFirmwareJob(payload models.FirmwareUpdatePayload, previous map[
 	return ""
 }
 
-func (p *Pool) trackFirmwareJob(ctx context.Context, job models.Job, location string) {
+func (p *Pool) trackFirmwareJob(ctx context.Context, job models.Job, location string) bool {
 	res, err := p.db.ExecContext(ctx, `UPDATE jobs SET idrac_job_id=?, result=NULL WHERE id=? AND status='running'`,
 		location, job.ID)
 	if err != nil {
 		log.Printf("firmware job[%s] could not save iDRAC job reference %s: %v", job.ID, location, err)
-		return
+		return false
 	}
 	if count, _ := res.RowsAffected(); count != 1 {
-		return
+		return false
 	}
 	p.removeFirmwareUploadSnapshot(job.ID)
 	p.hub.Emit("job_update", job.ServerID, map[string]any{
@@ -266,6 +307,7 @@ func (p *Pool) trackFirmwareJob(ctx context.Context, job models.Job, location st
 		"idrac_location": location, "message": "Firmware staged on iDRAC.",
 	})
 	log.Printf("firmware job[%s] iDRAC location: %s", job.ID, location)
+	return true
 }
 
 func (p *Pool) removeFirmwareUploadSnapshot(id string) {

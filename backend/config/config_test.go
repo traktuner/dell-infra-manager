@@ -26,3 +26,17 @@ func TestKubernetesServiceLinkDoesNotOverrideListenPort(t *testing.T) {
 		t.Errorf("namespaced listen port %q, want 8124", got)
 	}
 }
+
+func TestNamespacedPortRequiresValidNumber(t *testing.T) {
+	t.Setenv("SERVER_PORT", "tcp://10.96.0.3:8080")
+	for _, value := range []string{"tcp://localhost:80", "-1", "65536", "abc"} {
+		t.Setenv("DELL_INFRA_MANAGER_SERVER_PORT", value)
+		if got := Load().Server.Port; got != "8080" {
+			t.Errorf("invalid port %q overrode default: %q", value, got)
+		}
+	}
+	t.Setenv("SERVER_PORT", "8123")
+	if got := Load().Server.Port; got != "8123" {
+		t.Errorf("invalid namespaced port masked valid fallback: %q", got)
+	}
+}

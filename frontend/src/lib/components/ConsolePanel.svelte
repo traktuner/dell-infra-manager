@@ -30,6 +30,8 @@
 	let hostKeyChange = $state<SSHHostKeyChange | null>(null);
 	let hostKeyStatus = $state('');
 	let checkingHostKey = $state(false);
+	let authEnabled = $state<boolean | null>(null);
+	let showHostKeyOptions = $derived(mode === 'sol' && (connState === 'disconnected' || connState === 'error'));
 
 	let vncContainer = $state<HTMLDivElement | null>(null);
 	let solContainer = $state<HTMLDivElement | null>(null);
@@ -92,7 +94,7 @@
 	}
 
 	async function inspectHostKey() {
-		if (!serverId) return;
+		if (!authEnabled || !serverId) return;
 		checkingHostKey = true;
 		hostKeyChange = null;
 		hostKeyStatus = '';
@@ -111,7 +113,7 @@
 	}
 
 	async function forgetHostKey() {
-		if (!serverId || !hostKeyChange) return;
+		if (!authEnabled || !serverId || !hostKeyChange) return;
 		checkingHostKey = true;
 		try {
 			await api.console.forgetHostKey(serverId, hostKeyChange);
@@ -178,6 +180,10 @@
 	// ── SOL fallback ─────────────────────────────────────────────────────────
 	function startSOL() {
 		mode = 'sol';
+		authEnabled = null;
+		api.auth.me().then((me) => { authEnabled = me.auth_enabled; }).catch(() => {
+			hostKeyStatus = 'Could not verify proxy authentication. Reload the page to check SSH host keys.';
+		});
 		connState = 'connecting';
 		setTimeout(initSOLTerminal, 0);
 	}
@@ -311,7 +317,7 @@
 					Tipp: <kbd class="px-1 py-0.5 bg-zinc-800 rounded text-zinc-400">console com2</kbd> für Serial-over-LAN
 				</span>
 			{/if}
-			{#if mode === 'sol' && (connState === 'disconnected' || connState === 'error')}
+			{#if showHostKeyOptions && authEnabled}
 				<button
 					onclick={inspectHostKey}
 					disabled={checkingHostKey}
@@ -326,7 +332,12 @@
 		</div>
 	</div>
 
-	{#if hostKeyStatus}
+	{#if showHostKeyOptions && authEnabled === false}
+		<p role="status" class="border-b border-zinc-800 px-4 py-2 text-sm text-amber-300">
+			Checking or replacing an SSH host key here requires proxy authentication, which is disabled.
+			See “iDRAC connection security” in the README for manual recovery.
+		</p>
+	{:else if hostKeyStatus}
 		<p role="status" class="border-b border-zinc-800 px-4 py-2 text-sm text-zinc-300">{hostKeyStatus}</p>
 	{/if}
 	{#if hostKeyChange}

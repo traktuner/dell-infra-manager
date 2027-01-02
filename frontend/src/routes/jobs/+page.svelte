@@ -2,6 +2,7 @@
 	import type { Job, Server, WSEvent } from '$lib/types';
 	import { api } from '$lib/api';
 	import { wsManager } from '$lib/websocket';
+	import DismissUpload from '$lib/components/DismissUpload.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { onMount } from 'svelte';
 	import { Trash2, RefreshCw } from '@lucide/svelte';
@@ -129,7 +130,9 @@
 						<td class="px-5 py-3 text-zinc-500 text-xs">{formatDate(job.created_at)}</td>
 						<td class="px-5 py-3 text-zinc-500 text-xs">{formatDate(job.finished_at)}</td>
 						<td class="px-5 py-3">
-							{#if job.status !== 'running'}
+							{#if job.outcome_unknown}
+								<DismissUpload {job} onDismiss={load} />
+							{:else if job.status !== 'running'}
 								<button
 									onclick={() => deleteJob(job.server_id, job.id)}
 									class="p-1.5 text-zinc-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg"
@@ -180,7 +183,9 @@
 					<div><dt class="text-zinc-600">Created</dt><dd class="mt-1 text-zinc-400">{formatDate(job.created_at)}</dd></div>
 					<div><dt class="text-zinc-600">Finished</dt><dd class="mt-1 text-zinc-400">{formatDate(job.finished_at)}</dd></div>
 				</dl>
-				{#if job.status !== 'running'}
+				{#if job.outcome_unknown}
+					<DismissUpload {job} onDismiss={load} />
+				{:else if job.status !== 'running'}
 					<button onclick={() => deleteJob(job.server_id, job.id)} class="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-red-500/10 text-sm text-red-400">
 						<Trash2 class="h-4 w-4" /> Delete job
 					</button>

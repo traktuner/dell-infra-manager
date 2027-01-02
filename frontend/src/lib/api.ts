@@ -130,6 +130,8 @@ export const api = {
 		idrac: (id: string) => request<IDRACJob[]>('GET', `/servers/${id}/jobs/idrac`),
 		delete: (serverId: string, jobId: string) =>
 			request<void>('DELETE', `/servers/${serverId}/jobs/${jobId}`),
+		dismiss: (serverId: string, jobId: string) =>
+			request<void>('POST', `/servers/${serverId}/jobs/${jobId}/dismiss`, { confirm_local_only: true }),
 		clearAll: (serverId: string) => request<{ ok: boolean }>('DELETE', `/servers/${serverId}/jobs`)
 	},
 	eventlog: {

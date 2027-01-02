@@ -15,5 +15,6 @@ CREATE TABLE console_host_keys (
 
 CREATE TABLE firmware_uploads (
     job_id            TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-    previous_job_ids  TEXT NOT NULL
+    previous_job_ids  TEXT NOT NULL,
+    upload_started    INTEGER NOT NULL DEFAULT (unixepoch())
 );

@@ -41,7 +41,8 @@ func TestDeleteGoneAndUnreachableJobs(t *testing.T) {
 		want        int
 		remaining   int
 	}{
-		{"gone-active", "running", 204, 0},
+		{"unconfirmed-active", "running", 502, 1},
+		{"gone-terminal", "done", 204, 0},
 		{"remote-rejection", "done", 502, 1},
 		{"offline-done", "done", 204, 0},
 		{"offline-failed", "failed", 204, 0},
@@ -239,5 +240,110 @@ func TestConsoleOnlyAuthenticatesWithPinnedOrVerifiedReplacement(t *testing.T) {
 	pin, err := handler.loadHostKey(t.Context(), "test", listener.Addr().String())
 	if err != nil || pin.KeyType != replacement.PublicKey().Type() || pin.Fingerprint != change.NewFingerprint {
 		t.Fatalf("replacement pin %v, %v", pin, err)
+	}
+}
+
+func TestActiveDeleteChecksEntireQueueAfter404(t *testing.T) {
+	for _, tc := range []struct {
+		state, page string
+		want        int
+	}{
+		{"running", `{"Members":[{"Id":"JID_fixture"}]}`, 502},
+		{"queued", `{"Members":[{"Id":"JID_fixture"}]}`, 502},
+		{"queued", `{"Members":[]}`, 502},
+		{"running", `{"Members":[{"Id":"JID_2"}]}`, 204},
+	} {
+		t.Run(tc.state+tc.page, func(t *testing.T) {
+			var reads atomic.Int32
+			idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					w.WriteHeader(404)
+					return
+				}
+				reads.Add(1)
+				if r.URL.Query().Get("$skip") == "1" {
+					fmt.Fprint(w, tc.page)
+					return
+				}
+				fmt.Fprint(w, `{"Members":[{"Id":"JID_1"}],"Members@odata.count":2,"Members@odata.nextLink":"/redfish/v1/Managers/iDRAC.Embedded.1/Jobs?$skip=1"}`)
+			}))
+			defer idrac.Close()
+			db, router := testRouter(t, false, idrac.URL)
+			mustExec(t, db, `INSERT INTO jobs (id,server_id,type,status,idrac_job_id)
+				VALUES ('job','test','firmware_update',?,'/redfish/v1/TaskService/Tasks/JID_fixture')`, tc.state)
+			got := request(t, router, "DELETE", "/api/v1/servers/test/jobs/job", nil)
+			var rows int
+			if err := db.Get(&rows, "SELECT COUNT(*) FROM jobs"); err != nil || got.Code != tc.want || (rows == 0) != (tc.want == 204) || reads.Load() != 2 {
+				t.Fatalf("status=%d rows=%d queue reads=%d err=%v", got.Code, rows, reads.Load(), err)
+			}
+		})
+	}
+}
+
+func TestDismissOnlyConfirmedUncertainUploadLocally(t *testing.T) {
+	var calls atomic.Int32
+	idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(500) }))
+	defer idrac.Close()
+	db, router := testRouter(t, false, idrac.URL)
+	mustExec(t, db, `INSERT INTO jobs (id,server_id,type,status,result) VALUES
+		('job','test','firmware_update','running','Unknown outcome'),
+		('active','test','firmware_update','running',NULL),
+		('queued','test','firmware_update','queued',NULL),
+		('bios','test','bios_config','running','Unknown outcome'),
+		('missing','test','firmware_update','running','Unknown outcome'),
+		('linked','test','firmware_update','running','Unknown outcome')`)
+	mustExec(t, db, "UPDATE jobs SET idrac_job_id='JID_tracked' WHERE id='linked'")
+	mustExec(t, db, "INSERT INTO firmware_uploads(job_id,previous_job_ids) SELECT id,'{}' FROM jobs WHERE id!='missing'")
+	const base = "/api/v1/servers/test/jobs/"
+	const confirmed = `{"confirm_local_only":true}`
+	dismiss := func(id, body string, want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest("POST", base+id+"/dismiss", strings.NewReader(body)))
+		if rec.Code != want {
+			t.Errorf("dismiss %s=%d, want %d: %s", id, rec.Code, want, rec.Body)
+		}
+	}
+	if got := request(t, router, "DELETE", base+"job", nil); got.Code != 409 {
+		t.Fatalf("ordinary delete=%d", got.Code)
+	}
+	for _, body := range []string{"", "{}", `{"confirm_local_only":false}`} {
+		dismiss("job", body, 400)
+	}
+	for _, id := range []string{"active", "queued", "linked", "bios", "missing"} {
+		dismiss(id, confirmed, 409)
+	}
+	for _, endpoint := range []string{"/api/v1/jobs", "/api/v1/servers/test/jobs"} {
+		resp := request(t, router, "GET", endpoint, nil)
+		var jobs []struct {
+			ID      string
+			Unknown bool `json:"outcome_unknown"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &jobs); err != nil || len(jobs) != 6 {
+			t.Fatal("missing jobs", err)
+		}
+		for _, j := range jobs {
+			if j.Unknown != (j.ID == "job") {
+				t.Errorf("%s unexpected dismissal flag for %s", endpoint, j.ID)
+			}
+		}
+	}
+	dismiss("job", confirmed, 204)
+	dismiss("job", confirmed, 409)
+	var status, result string
+	var journals int
+	err := db.QueryRow("SELECT status, result, (SELECT count(*) FROM firmware_uploads WHERE job_id=jobs.id) FROM jobs WHERE id='job' AND finished_at IS NOT NULL").Scan(&status, &result, &journals)
+	if err != nil || status != "failed" || !strings.Contains(result, "iDRAC queue was not changed") || journals != 0 || calls.Load() != 0 {
+		t.Fatalf("status=%s result=%s journals=%d remote=%d err=%v", status, result, journals, calls.Load(), err)
+	}
+}
+
+func TestDisabledHostKeyRecoveryExplainsManualPath(t *testing.T) {
+	_, router := testRouter(t, false, "")
+	for _, method := range []string{"GET", "DELETE"} {
+		rec := request(t, router, method, "/api/v1/servers/test/console/host-key", nil)
+		if rec.Code != 403 || !strings.Contains(rec.Body.String(), "proxy authentication") || !strings.Contains(rec.Body.String(), "README") {
+			t.Errorf("%s: %d %s", method, rec.Code, rec.Body)
+		}
 	}
 }

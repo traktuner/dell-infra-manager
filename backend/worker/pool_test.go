@@ -140,7 +140,7 @@ func TestSystemPollDebouncesOfflineAndAlertsOnCriticalTransitions(t *testing.T) 
 	poll("Critical", "online")
 	poll("OK", "online")
 	poll("Critical", "online")
-	if got := strings.Join(notifier.events, " "); got != "health_critical:test health_critical:test health_critical:test server_offline:test health_critical:test health_critical:test" {
+	if got := strings.Join(notifier.events, " "); got != "health_critical:test health_critical:test health_critical:test server_offline:test server_offline:test health_critical:test health_critical:test" {
 		t.Fatalf("unexpected alert sequence %q", got)
 	}
 }

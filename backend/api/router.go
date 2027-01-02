@@ -88,6 +88,7 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 		// Jobs
 		api.GET("/servers/:id/jobs", jobs.GetServerJobs)      // local jobs we queued
 		api.GET("/servers/:id/jobs/idrac", jobs.GetIDRACJobs) // live iDRAC job queue
+		api.POST("/servers/:id/jobs/:jid/dismiss", jobs.DismissFirmwareUpload)
 		api.DELETE("/servers/:id/jobs/:jid", jobs.DeleteJob)
 		api.DELETE("/servers/:id/jobs", jobs.ClearAllJobs)
 
@@ -95,7 +96,7 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 		api.GET("/servers/:id/console", console.Connect)
 		hostKey := api.Group("/servers/:id/console/host-key", func(c *gin.Context) {
 			if !cfg.Auth.Enabled {
-				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "enable proxy authentication to change SSH host keys"})
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "SSH host key management requires proxy authentication. See the README for manual recovery."})
 				return
 			}
 			c.Next()
