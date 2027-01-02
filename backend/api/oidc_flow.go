@@ -19,6 +19,7 @@ type loginFlow struct {
 	State, Nonce, Verifier string
 	Expires                time.Time
 	Index                  int
+	Epoch                  uint64 // sign-outs before this sign-in started
 }
 
 // Keep one counter per expiry minute, never a table of pending logins.
@@ -59,6 +60,7 @@ func (a *oidcAuth) start(c *gin.Context) {
 		})
 	}
 	flow.Index = bucket.issued
+	flow.Epoch = a.epoch
 	bucket.issued++
 	a.mu.Unlock()
 
@@ -89,23 +91,6 @@ func (a *oidcAuth) openFlow(r *http.Request) (loginFlow, bool) {
 	return flow, true
 }
 
-// A consumed flow can still be exchanging its code when the user signs out.
-// The entry lets the logout cancel it, or remove the session it just created.
-type callbackRun struct {
-	cancelled bool
-	session   [32]byte
-}
-
-// cancelCallback runs on logout for the flow cookie the browser still holds.
-func (a *oidcAuth) cancelCallback(state string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if run := a.runs[state]; run != nil {
-		run.cancelled = true
-		a.removeLocked(run.session)
-	}
-}
-
 func (a *oidcAuth) consume(flow loginFlow) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -114,11 +99,5 @@ func (a *oidcAuth) consume(flow loginFlow) bool {
 		return false
 	}
 	bucket.used.SetBit(&bucket.used, flow.Index, 1)
-	a.runs[flow.State] = &callbackRun{}
-	time.AfterFunc(time.Until(flow.Expires)+time.Minute, func() {
-		a.mu.Lock()
-		delete(a.runs, flow.State)
-		a.mu.Unlock()
-	})
 	return true
 }

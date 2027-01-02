@@ -73,15 +73,15 @@ type oidcSession struct {
 	idle, expires, next time.Time
 }
 
-func (a *oidcAuth) createSession(c *gin.Context, s *oidcSession, state string) bool {
+func (a *oidcAuth) createSession(c *gin.Context, s *oidcSession, epoch uint64) bool {
 	id := rand.Text() + rand.Text()
 	key := sha256.Sum256([]byte(id))
 	now := time.Now()
 	s.idle, s.expires = now.Add(idleLifetime), now.Add(maxLifetime)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	run := a.runs[state]
-	if run != nil && run.cancelled {
+	// The user signed out while this sign-in was running.
+	if epoch != a.epoch {
 		return false
 	}
 	a.removeLocked(cookieKey(c, sessionCookie))
@@ -90,9 +90,7 @@ func (a *oidcAuth) createSession(c *gin.Context, s *oidcSession, state string) b
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	a.sessions[key] = s
-	if run != nil {
-		run.session = key
-	}
+	a.issued[key] = true
 	s.timer = time.AfterFunc(idleLifetime, func() { a.expire(key) })
 	setAuthCookie(c, sessionCookie, id, int(maxLifetime.Seconds()))
 	// Remember this browser even after the absolute session cookie expires.
@@ -262,6 +260,13 @@ func (a *oidcAuth) logout(c *gin.Context) {
 	a.mu.Lock()
 	s := a.sessions[key]
 	a.removeLocked(key)
+	if a.issued[key] {
+		// Sign out everywhere, including a sign-in still on its way.
+		a.epoch++
+		for other := range a.sessions {
+			a.removeLocked(other)
+		}
+	}
 	a.mu.Unlock()
 	if s != nil {
 		s.mu.Lock()
@@ -272,7 +277,6 @@ func (a *oidcAuth) logout(c *gin.Context) {
 	}
 	if flow, ok := a.openFlow(c.Request); ok {
 		a.consume(flow)
-		a.cancelCallback(flow.State)
 	}
 	// Other tabs may discover the closed session before Keycloak has
 	// finished logout. Prevent them from silently signing back in.

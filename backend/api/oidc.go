@@ -38,7 +38,10 @@ type oidcAuth struct {
 	seal     cipher.AEAD
 	minutes  map[int64]*loginMinute
 	sessions map[[32]byte]*oidcSession
-	runs     map[string]*callbackRun
+	// epoch counts sign-outs. issued remembers the session cookies handed out,
+	// so only their holder can count one: a client without a session cannot.
+	epoch  uint64
+	issued map[[32]byte]bool
 }
 
 func newOIDC(cfg *config.OIDCConfig, transport http.RoundTripper) (*oidcAuth, error) {
@@ -50,7 +53,7 @@ func newOIDC(cfg *config.OIDCConfig, transport http.RoundTripper) (*oidcAuth, er
 		cfg: cfg,
 		client: &http.Client{Transport: transport, Timeout: 10 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		seal: seal, minutes: make(map[int64]*loginMinute), sessions: make(map[[32]byte]*oidcSession), runs: make(map[string]*callbackRun),
+		seal: seal, minutes: make(map[int64]*loginMinute), sessions: make(map[[32]byte]*oidcSession), issued: make(map[[32]byte]bool),
 	}
 	provider, err := oidc.NewProvider(oidc.ClientContext(context.Background(), a.client), cfg.Issuer)
 	if err != nil {
@@ -165,7 +168,7 @@ func (a *oidcAuth) callback(c *gin.Context) {
 	}
 	// Require a working refresh grant and group mapper before admitting a user.
 	s.user = user
-	if !a.refresh(ctx, s) || !a.createSession(c, s, flow.State) {
+	if !a.refresh(ctx, s) || !a.createSession(c, s, flow.Epoch) {
 		fail()
 		return
 	}

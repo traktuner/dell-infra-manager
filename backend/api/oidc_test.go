@@ -579,41 +579,52 @@ func (h *hookTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestOIDCLogoutCancelsRunningCallback(t *testing.T) {
 	f := newFixture(t)
+	me := func(cookie string) int { return f.do("GET", "/api/v1/me", cookie, "").Code }
+	logout := func(cookie string) {
+		if f.do("POST", "/api/auth/logout", cookie, appOrigin).Code != 303 {
+			t.Fatal("logout refused")
+		}
+	}
+	base := f.auth.client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
 	for _, during := range []bool{true, false} {
+		session, _ := f.login(t)
 		flow, path := f.begin(t)
-		logout := func() {
-			if f.do("POST", "/api/auth/logout", flow, appOrigin).Code != 303 {
-				t.Fatal("logout refused")
-			}
-		}
-		base := f.auth.client.Transport
-		if base == nil {
-			base = http.DefaultTransport
-		}
+		f.do("GET", "/api/auth/oidc/login", "", "") // another tab starts a second sign-in
 		hook := &hookTransport{base: base}
 		if during {
-			hook.hook = logout
+			hook.hook = func() { logout(session) }
 		}
 		f.auth.client.Transport = hook
 		rec := f.do("GET", path, flow, "")
 		f.auth.client.Transport = base
 		if !during {
-			logout() // the browser has not received the callback response yet
+			logout(session) // the browser has not received the callback response yet
 		}
 		for _, cookie := range rec.Result().Cookies() {
-			if cookie.Name == sessionCookie && cookie.Value != "" &&
-				f.do("GET", "/api/v1/me", cookie.Name+"="+cookie.Value, "").Code != 401 {
-				t.Fatalf("session survived logout (during=%v)", during)
+			if cookie.Name == sessionCookie && cookie.Value != "" && me(cookie.Name+"="+cookie.Value) != 401 {
+				t.Fatalf("new session survived logout (during=%v)", during)
 			}
 		}
-		f.auth.mu.Lock()
-		left := len(f.auth.sessions)
-		f.auth.mu.Unlock()
-		if left != 0 {
-			t.Fatalf("%d sessions left (during=%v)", left, during)
+		if me(session) != 401 {
+			t.Fatal("old session survived logout")
 		}
 	}
-	f.login(t)
+	// A client without a session cannot end or block the user's sign-in.
+	session, _ := f.login(t)
+	stranger, _ := f.begin(t)
+	logout(stranger)
+	logout(sessionCookie + "=made-up")
+	if me(session) != 200 {
+		t.Fatal("a stranger ended the session")
+	}
+	flow, path := f.begin(t)
+	logout("")
+	if f.do("GET", path, flow, "").Header().Get("Location") != "/" {
+		t.Fatal("a stranger blocked the sign-in")
+	}
 }
 
 func TestOIDCAbandonedStarts(t *testing.T) {
