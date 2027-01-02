@@ -3,9 +3,9 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
-	"path"
 	"strings"
 	"sync"
 	"time"
@@ -13,9 +13,10 @@ import (
 	"github.com/dell-infra-manager/backend/api"
 	"github.com/dell-infra-manager/backend/config"
 	"github.com/dell-infra-manager/backend/crypto"
+	"github.com/dell-infra-manager/backend/database"
 	"github.com/dell-infra-manager/backend/models"
-	"github.com/dell-infra-manager/backend/notifier"
 	"github.com/dell-infra-manager/backend/redfish"
+	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -23,10 +24,17 @@ type Pool struct {
 	db    *sqlx.DB
 	hub   *api.Hub
 	cfg   *config.Config
-	notif *notifier.Notifier
+	notif notificationSender
 }
 
-func New(db *sqlx.DB, hub *api.Hub, cfg *config.Config, n *notifier.Notifier) *Pool {
+type notificationSender interface {
+	LoadSettings() (*models.NotificationSettings, error)
+	Send(event, serverID, subject, body string)
+	SendAsync(event, serverID, subject, body string)
+	ClearDedup(ctx context.Context, event, serverID, resetID string)
+}
+
+func New(db *sqlx.DB, hub *api.Hub, cfg *config.Config, n notificationSender) *Pool {
 	return &Pool{db: db, hub: hub, cfg: cfg, notif: n}
 }
 
@@ -99,8 +107,9 @@ func (p *Pool) serverWatcher(ctx context.Context) {
 			case !existing.updatedAt.Equal(s.UpdatedAt):
 				log.Printf("poller[%s] config changed, restarting", s.Name)
 				existing.cancel()
-				<-existing.alive
-				start(s)
+				// Let the canceled worker exit before replacing it. Continue
+				// scanning so other servers never wait for this worker.
+
 			}
 		}
 		for id, state := range running {
@@ -127,8 +136,6 @@ func (p *Pool) serverWatcher(ctx context.Context) {
 }
 
 // serverWorker runs the per-server polling loop until ctx is cancelled.
-// It tries SSE first (event-driven, low latency) and falls back to ticker-based
-// polling if SSE fails repeatedly (older firmware, network issues).
 func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 	password, err := crypto.Decrypt(s.Password)
 	if err != nil {
@@ -138,15 +145,9 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 		<-ctx.Done()
 		return
 	}
-	client := redfish.NewClient(s.Hostname, s.Port, s.Username, password, s.TLSVerify)
-
-	sseCh := make(chan redfish.SSEEvent, 64)
-	sseCtx, cancelSSE := context.WithCancel(ctx)
-	defer cancelSSE()
-	go func() {
-		client.SSEListener(sseCtx, s.ID, sseCh, p.cfg.Polling.SSEReconnectMaxRetries)
-		close(sseCh)
-	}()
+	client := redfish.NewClient(s.Hostname, s.Port, s.Username, password, s.TLSVerify).WithContext(ctx)
+	var system systemPollState
+	var jobMisses map[string]int
 
 	pol := p.cfg.Polling
 	systemTicker := time.NewTicker(time.Duration(pol.SystemIntervalSeconds) * time.Second)
@@ -168,7 +169,7 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 	// the others.
 	var wg sync.WaitGroup
 	pollers := []func(){
-		func() { p.pollSystem(client, s.ID, s.Name) },
+		func() { p.pollSystem(ctx, client, s.ID, s.Name, &system) },
 		func() { p.pollThermal(client, s.ID, s.Name) },
 		func() { p.pollPower(client, s.ID, s.Name) },
 		func() { p.pollStorage(client, s.ID, s.Name) },
@@ -184,19 +185,8 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 		select {
 		case <-ctx.Done():
 			return
-		case event, ok := <-sseCh:
-			if !ok {
-				// SSE listener gave up after max retries. Nil channel blocks
-				// forever, so this case never fires again — we keep polling.
-				sseCh = nil
-			} else {
-				p.hub.Emit("sse_event", event.ServerID, map[string]string{
-					"type": event.EventType,
-					"data": event.Data,
-				})
-			}
 		case <-systemTicker.C:
-			p.pollSystem(client, s.ID, s.Name)
+			p.pollSystem(ctx, client, s.ID, s.Name, &system)
 		case <-thermalTicker.C:
 			p.pollThermal(client, s.ID, s.Name)
 		case <-powerTicker.C:
@@ -206,7 +196,8 @@ func (p *Pool) serverWorker(ctx context.Context, s models.Server) {
 		case <-storageTicker.C:
 			p.pollStorage(client, s.ID, s.Name)
 		case <-jobTicker.C:
-			p.checkJobs(client, s.ID)
+			p.recoverPendingFirmwareUpload(ctx, s.ID)
+			jobMisses = p.checkJobs(ctx, client, s.ID, jobMisses)
 		}
 	}
 }
@@ -236,58 +227,126 @@ func (p *Pool) pollAndCache(serverID, name, kind, column string, fetch func() (a
 
 // ── Individual pollers (post-processing only) ────────────────────────────────
 
-// pollSystem also flips status=online and emits status events.
-// Status transitions trigger SMTP notifications:
-//   - online → offline      → "server_offline" alert
-//   - offline → online      → clear dedup so the next outage alerts again
-//   - health: anything → Critical → "health_critical" alert
-func (p *Pool) pollSystem(client *redfish.Client, serverID, name string) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("poller[%s] system PANIC: %v", name, r)
-		}
-	}()
+const offlineAfterFailures = 3
 
+type systemPollState struct {
+	failures     int
+	offlineAlert bool
+	health       string
+	hardware     *redfish.SystemInfo
+}
+
+func (p *Pool) pollSystem(ctx context.Context, client *redfish.Client, serverID, name string, state *systemPollState) {
 	prevStatus, _ := p.previousStatus(serverID)
-
 	sys, err := client.GetSystem()
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		p.db.Exec(`UPDATE server_cache SET status='offline' WHERE server_id=?`, serverID)
-		p.hub.Emit("server_status", serverID, map[string]string{"status": "offline"})
+		state.failures++
 		log.Printf("poller[%s] system error: %v", name, err)
-		if prevStatus == "online" {
-			p.notif.Send("server_offline", serverID,
+		if state.failures < offlineAfterFailures {
+			return
+		}
+		if prevStatus != "offline" {
+			if _, err := p.db.ExecContext(ctx, `INSERT INTO server_cache (server_id, status) VALUES (?, 'offline')
+				ON CONFLICT(server_id) DO UPDATE SET status='offline'`, serverID); err != nil {
+				log.Printf("poller[%s] cache offline state: %v", name, err)
+				return
+			}
+			p.hub.Emit("server_status", serverID, map[string]string{"status": "offline"})
+			state.offlineAlert = prevStatus == "online"
+		} else if state.failures == offlineAfterFailures {
+			// A restarted worker must retry an outage, but a server that
+			// has never been online has not transitioned to offline.
+			if err := p.db.GetContext(ctx, &state.offlineAlert, "SELECT last_seen IS NOT NULL FROM server_cache WHERE server_id=?", serverID); err != nil {
+				log.Printf("poller[%s] load outage history: %v", name, err)
+				return
+			}
+		}
+		if state.offlineAlert {
+			p.notif.SendAsync("server_offline", serverID,
 				fmt.Sprintf("[Dell iDRAC Manager] %s is OFFLINE", name),
 				fmt.Sprintf("Server %q became unreachable.\n\nLast error: %v\n\nThe server may be powered off, the network connection may be down, or the iDRAC interface may be unreachable.", name, err))
 		}
 		return
 	}
-	data, _ := json.Marshal(sys)
-	now := time.Now()
-	res, _ := p.db.Exec(`UPDATE server_cache SET system_json=?, last_seen=?, status='online' WHERE server_id=?`,
-		string(data), now, serverID)
-	if rows, _ := res.RowsAffected(); rows == 0 {
-		p.db.Exec(`INSERT OR IGNORE INTO server_cache (server_id, status) VALUES (?, 'online')`, serverID)
-		p.db.Exec(`UPDATE server_cache SET system_json=?, last_seen=?, status='online' WHERE server_id=?`,
-			string(data), now, serverID)
+	state.failures = 0
+	state.offlineAlert = false
+
+	if state.hardware == nil {
+		if client.ReadSystemHardware(sys) {
+			state.hardware = sys
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	} else {
+		sys.MemoryType = state.hardware.MemoryType
+		sys.MemorySpeedMHz = state.hardware.MemorySpeedMHz
+		sys.CoresPerCPU = state.hardware.CoresPerCPU
+		sys.ThreadsPerCPU = state.hardware.ThreadsPerCPU
+	}
+	var recovered []string
+	if prevStatus == "offline" {
+		recovered = append(recovered, "server_offline")
+	}
+	if (sys.Status.Health == "OK" || sys.Status.Health == "Warning") && state.health != sys.Status.Health {
+		recovered = append(recovered, "health_critical")
+	}
+	if err := p.cacheOnline(ctx, serverID, sys, recovered); err != nil {
+		log.Printf("poller[%s] cache system state: %v", name, err)
+		return
 	}
 	p.hub.Emit("server_status", serverID, map[string]string{"status": "online", "power_state": sys.PowerState})
 	p.hub.Emit("power_state", serverID, map[string]string{"state": sys.PowerState})
 
-	// Recovered: forget the offline dedup mark so a future outage alerts again.
-	if prevStatus == "offline" {
-		p.notif.ClearDedup(serverID, "server_offline")
-	}
-
-	// Health transition into Critical → alert.
 	if sys.Status.Health == "Critical" {
-		p.notif.Send("health_critical", serverID,
+		p.notif.SendAsync("health_critical", serverID,
 			fmt.Sprintf("[Dell iDRAC Manager] %s health: CRITICAL", name),
 			fmt.Sprintf("Server %q reports overall health = Critical.\n\nCheck the server's hardware sensors, drives, and power supplies via the dashboard or iDRAC web UI.", name))
-	} else if sys.Status.Health == "OK" {
-		// Recovered → forget so the next critical event isn't suppressed.
-		p.notif.ClearDedup(serverID, "health_critical")
 	}
+	if sys.Status.Health != "" {
+		state.health = sys.Status.Health
+	}
+}
+
+// Save recovery and its pending alert resets together. SMTP stays outside
+// the transaction and in queue order, including sends already in flight.
+func (p *Pool) cacheOnline(ctx context.Context, serverID string, sys *redfish.SystemInfo, recovered []string) error {
+	data, err := json.Marshal(sys)
+	if err != nil {
+		return err
+	}
+	const query = `INSERT INTO server_cache (server_id, system_json, last_seen, status)
+		VALUES (?, ?, ?, 'online') ON CONFLICT(server_id) DO UPDATE
+		SET system_json=excluded.system_json, last_seen=excluded.last_seen, status='online'`
+	if len(recovered) == 0 {
+		_, err := p.db.ExecContext(ctx, query, serverID, string(data), time.Now())
+		return err
+	}
+	tx, err := p.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, query, serverID, string(data), time.Now()); err != nil {
+		return err
+	}
+	resetID := uuid.NewString()
+	for _, event := range recovered {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_resets(server_id,event,reset_id) VALUES (?,?,?)
+			ON CONFLICT(server_id,event) DO UPDATE SET reset_id=excluded.reset_id`, serverID, event, resetID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, event := range recovered {
+		p.notif.ClearDedup(ctx, event, serverID, resetID)
+	}
+	return nil
 }
 
 func (p *Pool) previousStatus(serverID string) (string, error) {
@@ -325,51 +384,86 @@ func (p *Pool) pollStorage(client *redfish.Client, serverID, name string) {
 
 // checkJobs polls iDRAC for the status of each locally-tracked job in
 // queued/running state, updates the DB, and broadcasts via WebSocket.
-func (p *Pool) checkJobs(client *redfish.Client, serverID string) {
+func (p *Pool) checkJobs(ctx context.Context, client *redfish.Client, serverID string, misses map[string]int) map[string]int {
 	var jobs []models.Job
-	p.db.Select(&jobs, `SELECT * FROM jobs WHERE server_id=? AND status IN ('queued','running') AND idrac_job_id IS NOT NULL`, serverID)
+	if err := p.db.SelectContext(ctx, &jobs, `SELECT * FROM jobs WHERE server_id=?
+		AND status IN ('queued','running') AND idrac_job_id IS NOT NULL`, serverID); err != nil {
+		return misses
+	}
 
+	nextMisses := make(map[string]int)
 	for _, job := range jobs {
-		if job.IDRACJobID == nil {
+		iJob, err := client.GetJob(*job.IDRACJobID)
+		if errors.Is(err, redfish.ErrJobGone) {
+			const confirmationMisses = 3
+			nextMisses[job.ID] = misses[job.ID] + 1
+			if nextMisses[job.ID] < confirmationMisses || client.ConfirmJobAbsent(*job.IDRACJobID) != nil {
+				continue
+			}
+			iJob = &redfish.IDRACJob{ID: *job.IDRACJobID, Name: string(job.Type), JobState: "Removed", Message: err.Error()}
+		} else if err != nil {
 			continue
 		}
-		iJob, err := client.GetJob(path.Base(*job.IDRACJobID))
-		if err != nil {
-			continue
+		update := map[string]any{
+			"job_id": job.ID, "status": iJob.JobState,
+			"percent": iJob.PercentComplete, "message": iJob.Message,
 		}
-		p.hub.Emit("job_update", serverID, map[string]any{
-			"job_id":  job.ID,
-			"status":  iJob.JobState,
-			"percent": iJob.PercentComplete,
-			"message": iJob.Message,
-		})
 		if !redfish.IsJobDone(iJob.JobState) {
+			p.hub.Emit("job_update", serverID, update)
 			continue
 		}
 
-		status := models.JobStatusDone
-		if iJob.JobState == "Failed" {
-			status = models.JobStatusFailed
+		success := iJob.JobState == "Completed"
+		status := models.JobStatusFailed
+		if success {
+			status = models.JobStatusDone
 		}
 		result, _ := json.Marshal(iJob)
-		p.db.Exec(`UPDATE jobs SET status=?, result=?, finished_at=? WHERE id=?`,
-			string(status), string(result), time.Now(), job.ID)
-		if job.Type == models.JobTypeBiosConfig {
-			p.hub.Emit("bios_job_done", serverID, map[string]any{
-				"job_id":  job.ID,
-				"success": iJob.JobState == "Completed",
-			})
+		changed, err := p.finishTrackedJob(ctx, job, status, string(result))
+		if err != nil {
+			log.Printf("finish tracked job[%s]: %v", job.ID, err)
+			continue
 		}
-
-		// Notify on failure. We dedup by job ID so the same failed job doesn't
-		// re-alert if for some reason we keep polling it.
-		if iJob.JobState == "Failed" {
-			p.notif.Send("job_failed", job.ID,
+		if !changed {
+			continue
+		}
+		delete(nextMisses, job.ID)
+		update["finished"] = true
+		p.hub.Emit("job_update", serverID, update)
+		if job.Type == models.JobTypeBiosConfig {
+			p.hub.Emit("bios_job_done", serverID, map[string]any{"job_id": job.ID, "success": success})
+		}
+		if !success {
+			p.notif.SendAsync("job_failed", job.ID,
 				fmt.Sprintf("[Dell iDRAC Manager] Job FAILED: %s", iJob.Name),
 				fmt.Sprintf("Job %q on server %s failed.\n\niDRAC message:\n%s\n\nLocal job ID: %s\niDRAC job ID: %s",
 					iJob.Name, serverID, iJob.Message, job.ID, iJob.ID))
 		}
 	}
+	return nextMisses
+}
+
+func (p *Pool) finishTrackedJob(ctx context.Context, job models.Job, status models.JobStatus, result string) (bool, error) {
+	tx, err := p.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET status=?, result=?, finished_at=?
+		WHERE id=? AND status IN ('queued','running')`, status, result, time.Now(), job.ID)
+	if err != nil {
+		return false, err
+	}
+	if rows, err := res.RowsAffected(); err != nil || rows == 0 {
+		return false, err
+	}
+	if job.Type == models.JobTypeBiosConfig || job.Type == models.JobTypeFirmwareUpdate {
+		if err := database.InvalidateBIOS(ctx, tx, job.ServerID); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

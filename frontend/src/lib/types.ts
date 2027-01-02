@@ -15,10 +15,6 @@ export interface ServerCache {
 	system_json: string | null;
 	thermal_json: string | null;
 	power_json: string | null;
-	firmware_json: string | null;
-	storage_json: string | null;
-	bios_json: string | null;
-	virtualmedia_json: string | null;
 	last_seen: string | null;
 	status: 'online' | 'offline' | 'error' | 'unknown';
 }
@@ -110,6 +106,7 @@ export interface Job {
 	payload: string;
 	result: string | null;
 	idrac_job_id: string | null;
+	outcome_unknown: boolean;
 	created_at: string;
 	started_at: string | null;
 	finished_at: string | null;

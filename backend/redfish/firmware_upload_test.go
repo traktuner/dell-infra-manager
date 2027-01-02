@@ -3,8 +3,10 @@ package redfish
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -19,7 +21,7 @@ func TestUploadFirmwareStreamsCompleteMultipartWithOnReset(t *testing.T) {
 	payload := []byte("firmware-package-bytes")
 	client := &Client{
 		baseURL: "https://idrac.example/redfish/v1",
-		httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		uploadClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path != "/redfish/v1/UpdateService/MultipartUpload" {
 				t.Fatalf("unexpected path %q", req.URL.Path)
 			}
@@ -79,8 +81,53 @@ func TestUploadFirmwareStreamsCompleteMultipartWithOnReset(t *testing.T) {
 }
 
 func TestUploadFirmwareRejectsImmediateApply(t *testing.T) {
-	client := &Client{httpClient: &http.Client{}}
+	client := &Client{uploadClient: &http.Client{}}
 	if _, err := client.UploadFirmware("update.exe", strings.NewReader("x"), 1, "Immediate"); err == nil {
 		t.Fatal("expected Immediate apply to be rejected")
+	}
+}
+
+func TestFirmwareUploadReportsUnknownAfterRequestWasSent(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close() // iDRAC may already have staged the complete upload.
+	}))
+	defer server.Close()
+	client := &Client{baseURL: server.URL, uploadClient: server.Client()}
+	_, err := client.UploadFirmware("firmware.exe", strings.NewReader("package"), 7, "OnReset")
+	if !errors.Is(err, ErrFirmwareUploadUnknown) {
+		t.Fatalf("upload after missing response reported %v", err)
+	}
+}
+
+func TestFirmwareUploadHasSeparateResponseHeaderTimeout(t *testing.T) {
+	for _, verify := range []bool{false, true} {
+		client := NewClient("fixture.invalid", 443, "", "", verify)
+		ordinary := client.httpClient.Transport.(*http.Transport)
+		upload := client.uploadClient.Transport.(*http.Transport)
+		if upload.ResponseHeaderTimeout <= ordinary.ResponseHeaderTimeout ||
+			client.uploadClient.Timeout <= upload.ResponseHeaderTimeout ||
+			upload.TLSClientConfig.InsecureSkipVerify != ordinary.TLSClientConfig.InsecureSkipVerify {
+			t.Fatal("firmware upload needs a longer header timeout and the same TLS policy")
+		}
+	}
+}
+
+func TestFirmwareUploadWithoutReliableConfirmationIsUnknown(t *testing.T) {
+	for _, code := range []int{502, 503, 504, 500, 408, 206, 307} {
+		client := &Client{baseURL: "https://fixture.invalid", uploadClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+		})}}
+		if _, err := client.UploadFirmware("firmware.exe", strings.NewReader("pkg"), 3, "OnReset"); !errors.Is(err, ErrFirmwareUploadUnknown) {
+			t.Errorf("status %d: %v", code, err)
+		}
 	}
 }

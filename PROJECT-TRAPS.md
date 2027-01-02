@@ -39,6 +39,25 @@
   technology handle nested interactive controls inconsistently, especially on touch devices. Use a
   non-interactive card with a separate full-card link layer and keep action buttons above that layer.
   This applies to `frontend/src/lib/components/ServerCard.svelte`.
+- **Keep the legacy column shape of `server_cache` during migrations.** Released binaries
+  map `SELECT *` into a fixed Go struct after an appliance rollback. Add cache metadata in
+  a separate table, as in `backend/database/migrations/006_bios_console.sql`.
+- **Never use paginated queue membership or component names as proof of job identity or absence.**
+  Page offsets can shift at the same count. A gateway error can hide successful staging.
+  Require a single counted snapshot for absence and a direct upload reference for tracking in
+  `backend/redfish/jobs.go` and `backend/worker/firmware_job.go`.
+- **Persist alert resets with recovery and treat the final DATA reply as delivery.**
+  A restart can discard a queued reset and suppress the next incident. A lost QUIT reply after
+  DATA acceptance can duplicate mail. See `backend/worker/pool.go` and `backend/notifier/notifier.go`.
+
+- **Keep local dismissal separate from permission to repeat a firmware upload.**
+  Even a complete, empty queue can precede delayed staging. Keep the retry
+  requirement independent of local history and check it again before POST
+  in `backend/worker/firmware_job.go`. A returned ID from the old snapshot
+  cannot establish ownership.
+- **Process failed alert resets in notification order.** A stored recovery
+  can belong to a later incident while older mail is still queued. Replay
+  only resets already reached by `backend/notifier/notifier.go` at runtime.
 
 ## Working style here
 

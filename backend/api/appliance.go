@@ -407,30 +407,7 @@ func (h *ApplianceHandler) startRestartHelper(expectedHash, previous string) err
 		return err
 	}
 	scriptPath := script.Name()
-	body := fmt.Sprintf(`#!/bin/sh
-set -eu
-EXPECTED='%s'
-BIN='%s'
-PREVIOUS='%s'
-PORT='%d'
-LOG='/tmp/dell-infra-manager-update.log'
-{
-  sleep 1
-  rc-service dell-infra-manager restart
-  for i in $(seq 1 30); do
-    BODY=$(wget -qO- "http://127.0.0.1:$PORT/healthz?u=$(date +%%s)" 2>/dev/null || true)
-    echo "$BODY" | grep -q "$EXPECTED" && { echo "Update verified: $EXPECTED"; rm -f "$0"; exit 0; }
-    sleep 1
-  done
-  echo "Updated service did not verify; rolling back"
-  cp "$PREVIOUS" "$BIN.rollback"
-  chmod +x "$BIN.rollback"
-  mv "$BIN.rollback" "$BIN"
-  rc-service dell-infra-manager restart || true
-  rm -f "$0"
-  exit 1
-} >> "$LOG" 2>&1
-`, expectedHash, applianceExecutable, previous, h.port)
+	body := restartScript(expectedHash, applianceExecutable, previous, h.port, "/tmp/dell-infra-manager-update.log")
 	if _, err := script.WriteString(body); err != nil {
 		_ = script.Close()
 		_ = os.Remove(scriptPath)
@@ -455,4 +432,31 @@ LOG='/tmp/dell-infra-manager-update.log'
 		return err
 	}
 	return nil
+}
+
+func restartScript(expectedHash, binary, previous string, port int, logPath string) string {
+	return fmt.Sprintf(`#!/bin/sh
+set -eu
+EXPECTED='%s'
+BIN='%s'
+PREVIOUS='%s'
+PORT='%d'
+LOG='%s'
+{
+  sleep 1
+  rc-service dell-infra-manager restart || true
+  for i in $(seq 1 30); do
+    BODY=$(wget -qO- "http://127.0.0.1:$PORT/healthz?u=$(date +%%s)" 2>/dev/null || true)
+    echo "$BODY" | grep -q "$EXPECTED" && { echo "Update verified: $EXPECTED"; rm -f "$0"; exit 0; }
+    sleep 1
+  done
+  echo "Updated service did not verify; rolling back"
+  cp "$PREVIOUS" "$BIN.rollback"
+  chmod +x "$BIN.rollback"
+  mv "$BIN.rollback" "$BIN"
+  rc-service dell-infra-manager restart || true
+  rm -f "$0"
+  exit 1
+} >> "$LOG" 2>&1
+`, expectedHash, binary, previous, port, logPath)
 }

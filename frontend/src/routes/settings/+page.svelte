@@ -300,7 +300,7 @@
 					<label class="flex min-h-11 items-center gap-2 cursor-pointer p-2 hover:bg-zinc-800/50 rounded-lg">
 						<input type="checkbox" bind:checked={onJobFailed}
 							class="w-4 h-4 rounded border-zinc-700 bg-zinc-800 text-blue-500 focus:ring-blue-500"/>
-						An iDRAC job fails
+						An iDRAC job fails or a firmware upload cannot be confirmed
 					</label>
 					<label class="flex min-h-11 items-center gap-2 cursor-pointer p-2 hover:bg-zinc-800/50 rounded-lg">
 						<input type="checkbox" bind:checked={onFirmwareUpdates}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dell-infra-manager/backend/config"
+	"github.com/dell-infra-manager/backend/database"
 	"github.com/dell-infra-manager/backend/models"
 	"github.com/dell-infra-manager/backend/redfish"
 	"github.com/gin-gonic/gin"
@@ -43,7 +45,7 @@ func NewFirmwareHandler(db *sqlx.DB, hub *Hub, cfg *config.Config) *FirmwareHand
 // a signal to force a fresh inventory poll so catalog matching has real data.
 func missingSoftwareIds(comps []redfish.FirmwareComponent) bool {
 	for _, c := range comps {
-		if c.SoftwareId == "" {
+		if c.SoftwareId == "" && c.Status.Health != "Unreadable" {
 			return true
 		}
 	}
@@ -229,12 +231,13 @@ func (h *FirmwareHandler) comparisonForServer(id string, refresh bool) ([]redfis
 }
 
 type firmwareUpdateRequest struct {
-	Component   string `json:"component"    binding:"required"`
-	InventoryID string `json:"inventory_id"`
-	SoftwareID  string `json:"software_id"`
-	CatalogPath string `json:"catalog_path" binding:"required"`
-	Version     string `json:"version"`
-	ApplyTime   string `json:"apply_time"`
+	ConfirmRetryOf string `json:"confirm_retry_of"`
+	Component      string `json:"component"    binding:"required"`
+	InventoryID    string `json:"inventory_id"`
+	SoftwareID     string `json:"software_id"`
+	CatalogPath    string `json:"catalog_path" binding:"required"`
+	Version        string `json:"version"`
+	ApplyTime      string `json:"apply_time"`
 }
 
 var errFirmwareAlreadyQueued = errors.New("this firmware package is already queued or running for the server")
@@ -255,10 +258,15 @@ func (h *FirmwareHandler) QueueUpdate(c *gin.Context) {
 		return
 	}
 
-	jobID, err := h.enqueueFirmwareUpdate(id, req.Component, req.CatalogPath, req.Version)
+	jobID, err := h.enqueueFirmwareUpdate(c.Request.Context(), id, req)
 	if err != nil {
+		var retry *database.FirmwareRetryRequired
+		if errors.As(err, &retry) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "retry_of": retry.JobID})
+			return
+		}
 		status := http.StatusInternalServerError
-		if errors.Is(err, errFirmwareAlreadyQueued) {
+		if errors.Is(err, errFirmwareAlreadyQueued) || errors.Is(err, database.ErrRetryMismatch) {
 			status = http.StatusConflict
 		}
 		c.JSON(status, gin.H{"error": err.Error()})
@@ -295,15 +303,18 @@ func (h *FirmwareHandler) validateFirmwareRequest(serverID string, req firmwareU
 	return fmt.Errorf("the requested package is not the current outdated match for this server; run the firmware check again")
 }
 
-func (h *FirmwareHandler) enqueueFirmwareUpdate(serverID, component, catalogPath, version string) (string, error) {
+func (h *FirmwareHandler) enqueueFirmwareUpdate(ctx context.Context, serverID string, req firmwareUpdateRequest) (string, error) {
+	if err := database.CheckFirmwareRetry(ctx, h.db, serverID, req.CatalogPath, req.ConfirmRetryOf); err != nil {
+		return "", err
+	}
 	payload, err := json.Marshal(models.FirmwareUpdatePayload{
-		Component: component, CatalogPath: catalogPath, Version: version,
+		Component: req.Component, CatalogPath: req.CatalogPath, Version: req.Version, ConfirmRetryOf: req.ConfirmRetryOf,
 	})
 	if err != nil {
 		return "", err
 	}
 	jobID := uuid.New().String()
-	result, err := h.db.Exec(`
+	result, err := h.db.ExecContext(ctx, `
 		INSERT INTO jobs (id, server_id, type, status, payload, created_at)
 		SELECT ?, ?, ?, ?, ?, ?
 		WHERE NOT EXISTS (
@@ -312,7 +323,7 @@ func (h *FirmwareHandler) enqueueFirmwareUpdate(serverID, component, catalogPath
 			AND json_extract(payload, '$.catalog_path') = ?
 		)`,
 		jobID, serverID, string(models.JobTypeFirmwareUpdate), string(models.JobStatusQueued), string(payload), time.Now(),
-		serverID, string(models.JobTypeFirmwareUpdate), catalogPath,
+		serverID, string(models.JobTypeFirmwareUpdate), req.CatalogPath,
 	)
 	if err != nil {
 		return "", err
@@ -349,7 +360,7 @@ func (h *FirmwareHandler) BulkQueueUpdate(c *gin.Context) {
 			results = append(results, map[string]interface{}{"server_id": id, "ok": false, "error": err.Error()})
 			continue
 		}
-		jobID, err := h.enqueueFirmwareUpdate(id, req.Component, req.CatalogPath, req.Version)
+		jobID, err := h.enqueueFirmwareUpdate(c.Request.Context(), id, validation)
 		if err != nil {
 			results = append(results, map[string]interface{}{"server_id": id, "ok": false, "error": err.Error()})
 		} else {

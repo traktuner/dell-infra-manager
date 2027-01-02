@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Job } from '$lib/types';
+	import DismissUpload from '$lib/components/DismissUpload.svelte';
 	import StatusBadge from './StatusBadge.svelte';
 	import { Trash2 } from '@lucide/svelte';
 	import { api } from '$lib/api';
@@ -41,6 +42,9 @@
 					<td class="py-3 pr-4 text-zinc-300 font-mono text-xs">{job.type}</td>
 					<td class="py-3 pr-4">
 						<StatusBadge status={job.status} size="sm" />
+						{#if job.status === 'running' && job.result}
+							<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+						{/if}
 					</td>
 					<td class="py-3 pr-4 w-32">
 						{#if job.status === 'running'}
@@ -58,7 +62,9 @@
 					<td class="py-3 pr-4 text-zinc-500 text-xs">{formatDate(job.created_at)}</td>
 					<td class="py-3 pr-4 text-zinc-500 text-xs">{formatDate(job.finished_at)}</td>
 					<td class="py-3">
-						{#if job.status !== 'running'}
+						{#if job.outcome_unknown}
+							<DismissUpload {job} onDismiss={ondelete} />
+						{:else if job.status !== 'running'}
 							<button
 								onclick={() => deleteJob(job.server_id, job.id)}
 								class="p-1.5 text-zinc-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
@@ -84,6 +90,9 @@
 			<div class="flex items-start justify-between gap-3">
 				<span class="break-all font-mono text-xs text-zinc-300">{job.type}</span>
 				<StatusBadge status={job.status} size="sm" />
+				{#if job.status === 'running' && job.result}
+					<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+				{/if}
 			</div>
 			{#if job.status === 'running'}
 				<div class="mt-3 h-1.5 w-full rounded-full bg-zinc-800"><div class="h-1.5 w-1/2 rounded-full bg-blue-500"></div></div>
@@ -94,7 +103,9 @@
 				<div><dt class="text-zinc-600">Created</dt><dd class="mt-1 text-zinc-400">{formatDate(job.created_at)}</dd></div>
 				<div><dt class="text-zinc-600">Finished</dt><dd class="mt-1 text-zinc-400">{formatDate(job.finished_at)}</dd></div>
 			</dl>
-			{#if job.status !== 'running'}
+			{#if job.outcome_unknown}
+				<DismissUpload {job} onDismiss={ondelete} />
+			{:else if job.status !== 'running'}
 				<button onclick={() => deleteJob(job.server_id, job.id)} class="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-red-500/10 text-sm text-red-400">
 					<Trash2 class="h-4 w-4" /> Delete job
 				</button>

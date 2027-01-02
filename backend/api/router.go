@@ -11,11 +11,20 @@ import (
 )
 
 func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, staticFiles fs.FS) *gin.Engine {
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
+	originProtection := http.NewCrossOriginProtection()
+	r.Use(func(c *gin.Context) {
+		if err := originProtection.Check(c.Request); err != nil {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin request denied"})
+			return
+		}
+		c.Next()
+	})
 
 	servers := NewServerHandler(db, hub)
 	actions := NewActionHandler(db, hub)
-	bios := NewBiosHandler(db, hub)
+	bios := NewBiosHandler(db, hub, cfg.Polling.BiosIntervalHours)
 	vm := NewVirtualMediaHandler(db, hub)
 	fw := NewFirmwareHandler(db, hub, cfg)
 	storage := NewStorageHandler(db)
@@ -79,11 +88,22 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 		// Jobs
 		api.GET("/servers/:id/jobs", jobs.GetServerJobs)      // local jobs we queued
 		api.GET("/servers/:id/jobs/idrac", jobs.GetIDRACJobs) // live iDRAC job queue
+		api.DELETE("/servers/:id/jobs/idrac/:jid", jobs.DeleteIDRACJob)
+		api.POST("/servers/:id/jobs/:jid/dismiss", jobs.DismissFirmwareUpload)
 		api.DELETE("/servers/:id/jobs/:jid", jobs.DeleteJob)
 		api.DELETE("/servers/:id/jobs", jobs.ClearAllJobs)
 
 		// Console: SSH/SOL (fallback)
 		api.GET("/servers/:id/console", console.Connect)
+		hostKey := api.Group("/servers/:id/console/host-key", func(c *gin.Context) {
+			if !cfg.Auth.Enabled {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "SSH host key management requires proxy authentication. See the README for manual recovery."})
+				return
+			}
+			c.Next()
+		})
+		hostKey.GET("", console.InspectHostKey)
+		hostKey.DELETE("", console.ForgetHostKey)
 
 		// Console: VNC/KVM via noVNC. /enable is idempotent — call it on every
 		// open; it reads iDRAC state and only PATCHes when (re)configuration is needed.
@@ -109,7 +129,7 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 	}
 
 	// WebSocket
-	r.GET("/ws", hub.HandleWS)
+	r.GET("/ws", AuthMiddleware(cfg.Auth), hub.HandleWS)
 
 	// Serve embedded SvelteKit SPA — static assets directly, unknown paths → index.html
 	sub, _ := fs.Sub(staticFiles, "frontend/dist")

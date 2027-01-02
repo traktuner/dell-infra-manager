@@ -24,10 +24,10 @@ type SystemInfo struct {
 	// (not part of the Redfish System object). Marshaled into system_json
 	// so the frontend can show DDR4 2933 MHz / Xeon Gold etc. without an
 	// extra round-trip per server.
-	MemoryType      string `json:"MemoryType,omitempty"`
-	MemorySpeedMHz  int    `json:"MemorySpeedMHz,omitempty"`
-	CoresPerCPU     int    `json:"CoresPerCPU,omitempty"`
-	ThreadsPerCPU   int    `json:"ThreadsPerCPU,omitempty"`
+	MemoryType     string `json:"MemoryType,omitempty"`
+	MemorySpeedMHz int    `json:"MemorySpeedMHz,omitempty"`
+	CoresPerCPU    int    `json:"CoresPerCPU,omitempty"`
+	ThreadsPerCPU  int    `json:"ThreadsPerCPU,omitempty"`
 }
 
 func (c *Client) GetSystem() (*SystemInfo, error) {
@@ -36,13 +36,20 @@ func (c *Client) GetSystem() (*SystemInfo, error) {
 		return nil, err
 	}
 
+	return &s, nil
+}
+
+// ReadSystemHardware fills hardware details and reports whether both reads succeeded.
+func (c *Client) ReadSystemHardware(s *SystemInfo) bool {
+	memoryOK, processorsOK := false, false
 	// Best-effort enrichment: find the first populated DIMM for memory type/speed.
 	// Probe up to 8 slots sequentially — first slot is usually populated, so
 	// this is typically a single extra round-trip.
 	var memCol struct {
 		Members []ODataRef `json:"Members"`
 	}
-	if c.get("/Systems/System.Embedded.1/Memory", &memCol) == nil {
+	if c.get("/Systems/System.Embedded.1/Memory", &memCol) == nil && memCol.Members != nil {
+		memoryOK = true
 		max := 8
 		if len(memCol.Members) < max {
 			max = len(memCol.Members)
@@ -56,11 +63,13 @@ func (c *Client) GetSystem() (*SystemInfo, error) {
 				} `json:"Status"`
 			}
 			if c.get(stripBaseURL(memCol.Members[i].ID), &d) != nil {
+				memoryOK = false
 				continue
 			}
 			if d.Status.State == "Enabled" && d.MemoryDeviceType != "" {
 				s.MemoryType = d.MemoryDeviceType
 				s.MemorySpeedMHz = d.OperatingSpeedMhz
+				memoryOK = true
 				break
 			}
 		}
@@ -70,16 +79,17 @@ func (c *Client) GetSystem() (*SystemInfo, error) {
 	var procCol struct {
 		Members []ODataRef `json:"Members"`
 	}
-	if c.get("/Systems/System.Embedded.1/Processors", &procCol) == nil && len(procCol.Members) > 0 {
-		var p struct {
-			TotalCores   int `json:"TotalCores"`
-			TotalThreads int `json:"TotalThreads"`
-		}
-		if c.get(stripBaseURL(procCol.Members[0].ID), &p) == nil {
+	if c.get("/Systems/System.Embedded.1/Processors", &procCol) == nil && procCol.Members != nil {
+		processorsOK = true
+		if len(procCol.Members) > 0 {
+			var p struct {
+				TotalCores   int `json:"TotalCores"`
+				TotalThreads int `json:"TotalThreads"`
+			}
+			processorsOK = c.get(stripBaseURL(procCol.Members[0].ID), &p) == nil
 			s.CoresPerCPU = p.TotalCores
 			s.ThreadsPerCPU = p.TotalThreads
 		}
 	}
-
-	return &s, nil
+	return memoryOK && processorsOK
 }

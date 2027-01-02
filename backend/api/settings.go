@@ -33,7 +33,7 @@ func (h *SettingsHandler) GetNotifications(c *gin.Context) {
 type updateNotificationsRequest struct {
 	Enabled           bool   `json:"enabled"`
 	SMTPHost          string `json:"smtp_host"`
-	SMTPPort          int    `json:"smtp_port"`
+	SMTPPort          int    `json:"smtp_port" binding:"min=1,max=65535"`
 	SMTPUsername      string `json:"smtp_username"`
 	SMTPPassword      string `json:"smtp_password,omitempty"` // empty = keep existing
 	SMTPFrom          string `json:"smtp_from"`
@@ -46,13 +46,10 @@ type updateNotificationsRequest struct {
 }
 
 func (h *SettingsHandler) UpdateNotifications(c *gin.Context) {
-	var req updateNotificationsRequest
+	req := updateNotificationsRequest{SMTPPort: 587}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	if req.SMTPPort == 0 {
-		req.SMTPPort = 587
 	}
 	if req.SMTPTLS == "" {
 		req.SMTPTLS = "starttls"
@@ -97,13 +94,10 @@ func (h *SettingsHandler) SendDigestNow(c *gin.Context) {
 // TestNotifications fires off a test email using the request body's settings —
 // useful before saving. If smtp_password is empty we use the stored one.
 func (h *SettingsHandler) TestNotifications(c *gin.Context) {
-	var req updateNotificationsRequest
+	req := updateNotificationsRequest{SMTPPort: 587}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
-	}
-	if req.SMTPPort == 0 {
-		req.SMTPPort = 587
 	}
 	if req.SMTPTLS == "" {
 		req.SMTPTLS = "starttls"

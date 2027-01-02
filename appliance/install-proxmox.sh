@@ -273,7 +273,7 @@ echo \"→ Restarting service with new binary…\"
 cp -p \"\$BIN\" \"\$PREV\"
 chmod +x \"\$NEW\"
 mv \"\$NEW\" \"\$BIN\"
-rc-service dell-infra-manager restart >/dev/null
+rc-service dell-infra-manager restart >/dev/null || true
 
 # Health check — verify the exact new binary and rollback on failure.
 for i in \$(seq 1 30); do

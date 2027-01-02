@@ -156,7 +156,11 @@
 		bulking = true;
 		bulkError = '';
 		try {
-			await api.firmware.bulkUpdate(request.servers.map((s) => s.id), request.component, request.catalogPath, request.version);
+			const results = await api.firmware.bulkUpdate(request.servers.map((s) => s.id), request.component, request.catalogPath, request.version);
+			bulkError = results.filter((r) => !r.ok).map((r) => {
+				const server = request.servers.find((s) => s.id === r.server_id);
+				return `${server?.name ?? r.server_id} was not queued. ${r.error}`;
+			}).join(' · ');
 		} catch (e) {
 			bulkError = (e as Error).message;
 		} finally {
@@ -320,7 +324,7 @@
 								</div>
 							{:else}
 								<FirmwareTable
-									serverId={server.id}
+									serverId={server.id} serverName={server.name}
 									{components}
 									updates={serverUpdates}
 									{checked}

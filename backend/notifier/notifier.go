@@ -5,18 +5,21 @@
 //   - "server_offline"     → server became unreachable
 //   - "health_critical"    → hardware health flipped to Critical
 //   - "job_failed"         → an iDRAC job ended with state Failed
+//   - "firmware_uncertain" → upload could not be confirmed
 //   - "firmware_updates"   → new firmware versions available (digest, daily)
 //
-// Each event is deduped per (server_id, event_type) for the cooldown window
-// so a flapping server doesn't email on every poll.
+// Delivered offline and critical alerts remain suppressed until recovery.
 package notifier
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,12 +33,100 @@ import (
 // homelab/small fleet use. Override per deployment if needed.
 const DedupCooldown = 1 * time.Hour
 
+const smtpTimeout = 15 * time.Second
+
+type notification struct {
+	event, serverID, subject, body string
+	resetID                        string
+}
+
 type Notifier struct {
-	db *sqlx.DB
+	db      *sqlx.DB
+	pending chan notification
 }
 
 func New(db *sqlx.DB) *Notifier {
-	return &Notifier{db: db}
+	return &Notifier{db: db, pending: make(chan notification, 64)}
+}
+
+func (n *Notifier) Run(ctx context.Context) {
+	// Retry only resets already reached in FIFO order. Reading all stored
+	// resets here could apply a later recovery ahead of an earlier alert.
+	type key struct{ server, event string }
+	failed := make(map[key]notification)
+	// Keys whose alert was already delivered while the reset is still failing.
+	delivered := make(map[key]bool)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-n.pending:
+			if ctx.Err() != nil {
+				return
+			}
+			k := key{msg.serverID, msg.event}
+			if msg.resetID != "" {
+				failed[k] = msg
+				delete(delivered, k) // a recovery starts a new incident
+			}
+			if reset, ok := failed[k]; ok {
+				if err := n.clearDedup(ctx, reset); err != nil {
+					log.Printf("notifier: clear %s cooldown before next alert: %v", msg.event, err)
+				} else {
+					delete(failed, k)
+					if delivered[k] {
+						// The reset also removed the mark of the mail that was just sent.
+						n.markSent(k.server, k.event)
+						delete(delivered, k)
+					}
+				}
+			}
+			if msg.resetID != "" {
+				continue
+			}
+			// A failed reset leaves the previous incident's suppression in
+			// place. Send the new incident's alert once despite it.
+			if _, resetPending := failed[k]; !resetPending {
+				n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body, false)
+			} else if !delivered[k] {
+				delivered[k] = n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body, true)
+			}
+		}
+	}
+}
+
+// SendAsync keeps SMTP delays out of the polling loop.
+func (n *Notifier) SendAsync(event, serverID, subject, body string) {
+	select {
+	case n.pending <- notification{event: event, serverID: serverID, subject: subject, body: body}:
+	default:
+		log.Printf("notifier: queue full, dropped %s alert", event)
+	}
+}
+
+// ClearDedup clears a server event's cooldown in the same order as queued
+// emails, so an earlier in-flight send cannot restore the cleared cooldown.
+func (n *Notifier) ClearDedup(ctx context.Context, event, serverID, resetID string) {
+	select {
+	case n.pending <- notification{event: event, serverID: serverID, resetID: resetID}:
+	case <-ctx.Done():
+	}
+}
+
+func (n *Notifier) clearDedup(ctx context.Context, msg notification) error {
+	tx, err := n.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_dedup WHERE server_id=? AND event=?`, msg.serverID, msg.event); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_resets WHERE server_id=? AND event=? AND reset_id=?`,
+		msg.serverID, msg.event, msg.resetID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LoadSettings returns the current SMTP configuration. Always non-nil thanks
@@ -87,33 +178,39 @@ func (n *Notifier) SaveSettings(in *models.NotificationSettings, plainPassword s
 // per-event toggle is on. serverID can be empty for non-server-scoped events
 // ("firmware_updates" digest); dedup key falls back to "_global".
 func (n *Notifier) Send(event, serverID, subject, body string) {
+	n.send(context.Background(), event, serverID, subject, body, false)
+}
+
+// send reports whether the mail was handed to the relay.
+func (n *Notifier) send(ctx context.Context, event, serverID, subject, body string, skipDedup bool) bool {
 	settings, err := n.LoadSettings()
 	if err != nil || !settings.Enabled || settings.SMTPHost == "" {
-		return
+		return false
 	}
 	if !n.eventEnabled(settings, event) {
-		return
+		return false
 	}
 	dedupKey := serverID
 	if dedupKey == "" {
 		dedupKey = "_global"
 	}
-	if n.recentlySent(dedupKey, event) {
-		return
+	if !skipDedup && n.recentlySent(dedupKey, event) {
+		return false
 	}
 
 	recipients, err := parseRecipients(settings.Recipients)
 	if err != nil || len(recipients) == 0 {
 		log.Printf("notifier: no recipients configured (recipients=%q)", settings.Recipients)
-		return
+		return false
 	}
 
-	if err := n.smtpSend(settings, recipients, subject, body); err != nil {
+	if err := n.smtpSend(ctx, settings, recipients, subject, body); err != nil {
 		log.Printf("notifier: SMTP send failed: %v", err)
-		return
+		return false
 	}
 	n.markSent(dedupKey, event)
 	log.Printf("notifier: %s [%s] sent to %d recipient(s)", event, dedupKey, len(recipients))
+	return true
 }
 
 // TestSend ignores the enable flag and dedup — used by the "Send Test Email"
@@ -134,7 +231,7 @@ func (n *Notifier) TestSend(settings *models.NotificationSettings, plainPassword
 	}
 	cfg := *settings
 	cfg.SMTPPassword = pw // pass plaintext to smtpSendInner via local copy
-	return n.smtpSendInner(&cfg, recipients,
+	return n.smtpSendInner(context.Background(), &cfg, recipients,
 		"[Dell iDRAC Manager] Test email",
 		"This is a test email from the Dell iDRAC Manager.\n\nIf you can read this, SMTP is configured correctly.")
 }
@@ -147,7 +244,7 @@ func (n *Notifier) eventEnabled(s *models.NotificationSettings, event string) bo
 		return s.OnServerOffline
 	case "health_critical":
 		return s.OnHealthCritical
-	case "job_failed":
+	case "job_failed", "firmware_uncertain":
 		return s.OnJobFailed
 	case "firmware_updates":
 		return s.OnFirmwareUpdates
@@ -163,7 +260,7 @@ func (n *Notifier) recentlySent(serverID, event string) bool {
 	if err != nil {
 		return false
 	}
-	return time.Since(sentAt) < DedupCooldown
+	return event == "server_offline" || event == "health_critical" || time.Since(sentAt) < DedupCooldown
 }
 
 func (n *Notifier) markSent(serverID, event string) {
@@ -171,14 +268,6 @@ func (n *Notifier) markSent(serverID, event string) {
 		INSERT INTO notification_dedup (server_id, event, sent_at) VALUES (?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(server_id, event) DO UPDATE SET sent_at = CURRENT_TIMESTAMP`,
 		serverID, event)
-}
-
-// ClearDedup forgets a previous send so the next event triggers an email
-// immediately. Use when the user explicitly resets the alert state, or when
-// the opposite event happens (e.g. server back online → forget "offline" mark
-// so a future offline alert isn't suppressed).
-func (n *Notifier) ClearDedup(serverID, event string) {
-	n.db.Exec(`DELETE FROM notification_dedup WHERE server_id=? AND event=?`, serverID, event)
 }
 
 func parseRecipients(raw string) ([]string, error) {
@@ -199,19 +288,21 @@ func parseRecipients(raw string) ([]string, error) {
 	return out, nil
 }
 
-func (n *Notifier) smtpSend(s *models.NotificationSettings, to []string, subject, body string) error {
-	pw, err := crypto.Decrypt(s.SMTPPassword)
-	if err != nil {
-		return fmt.Errorf("decrypt smtp password: %w", err)
-	}
+func (n *Notifier) smtpSend(ctx context.Context, s *models.NotificationSettings, to []string, subject, body string) error {
 	cfg := *s
-	cfg.SMTPPassword = pw
-	return n.smtpSendInner(&cfg, to, subject, body)
+	if s.SMTPPassword != "" {
+		pw, err := crypto.Decrypt(s.SMTPPassword)
+		if err != nil {
+			return fmt.Errorf("decrypt smtp password: %w", err)
+		}
+		cfg.SMTPPassword = pw
+	}
+	return n.smtpSendInner(ctx, &cfg, to, subject, body)
 }
 
-// smtpSendInner expects SMTPPassword to be PLAINTEXT (not the encrypted DB form).
-func (n *Notifier) smtpSendInner(s *models.NotificationSettings, to []string, subject, body string) error {
-	addr := fmt.Sprintf("%s:%d", s.SMTPHost, s.SMTPPort)
+// smtpSendInner expects SMTPPassword in plaintext.
+func (n *Notifier) smtpSendInner(ctx context.Context, s *models.NotificationSettings, to []string, subject, body string) error {
+	addr := net.JoinHostPort(s.SMTPHost, strconv.Itoa(s.SMTPPort))
 	from := s.SMTPFrom
 	if from == "" {
 		from = s.SMTPUsername
@@ -220,30 +311,46 @@ func (n *Notifier) smtpSendInner(s *models.NotificationSettings, to []string, su
 	if s.SMTPUsername != "" {
 		auth = smtp.PlainAuth("", s.SMTPUsername, s.SMTPPassword, s.SMTPHost)
 	}
-
 	msg := []byte(fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s",
 		from, strings.Join(to, ", "), subject, body))
 
-	switch s.SMTPTLS {
-	case "tls":
-		return sendOverImplicitTLS(addr, s.SMTPHost, auth, from, to, msg)
-	default: // "starttls" or "none"
-		return smtp.SendMail(addr, auth, from, to, msg)
-	}
-}
-
-// sendOverImplicitTLS handles the SMTPS case (port 465). Stdlib smtp.SendMail
-// only knows STARTTLS, so we open the TLS connection ourselves.
-func sendOverImplicitTLS(addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
-	conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host}) //nolint:gosec
+	ctx, cancel := context.WithTimeout(ctx, smtpTimeout)
+	defer cancel()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
-	c, err := smtp.NewClient(conn, host)
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+
+	tlsConfig := &tls.Config{ServerName: s.SMTPHost}
+	var smtpConn net.Conn = conn
+	if s.SMTPTLS == "tls" {
+		tlsConn := tls.Client(conn, tlsConfig)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		smtpConn = tlsConn
+	}
+	c, err := smtp.NewClient(smtpConn, s.SMTPHost)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	if s.SMTPTLS != "tls" {
+		// Preserve the opportunistic STARTTLS used by smtp.SendMail.
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(tlsConfig); err != nil {
+				return err
+			}
+		}
+	}
 	if auth != nil {
 		if err := c.Auth(auth); err != nil {
 			return err
@@ -267,5 +374,8 @@ func sendOverImplicitTLS(addr, host string, auth smtp.Auth, from string, to []st
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// DATA's final 250 transfers responsibility to the relay. A missing
+	// QUIT reply cannot undo acceptance and must not cause another send.
+	_ = c.Quit()
+	return nil
 }

@@ -2,6 +2,7 @@
 	import type { Job, Server, WSEvent } from '$lib/types';
 	import { api } from '$lib/api';
 	import { wsManager } from '$lib/websocket';
+	import DismissUpload from '$lib/components/DismissUpload.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { onMount } from 'svelte';
 	import { Trash2, RefreshCw } from '@lucide/svelte';
@@ -9,6 +10,7 @@
 	let jobs = $state<Job[]>([]);
 	let servers = $state<Map<string, Server>>(new Map());
 	let loading = $state(true);
+	let error = $state('');
 
 	// Track per-job progress from WebSocket
 	let progress = $state<Map<string, { percent: number; message: string }>>(new Map());
@@ -24,7 +26,17 @@
 	onMount(() => {
 		load();
 		const unsub = wsManager.on('job_update', (e: WSEvent) => {
-			const d = e.data as { job_id?: string; percent?: number; message?: string };
+			const d = e.data as {
+				job_id?: string;
+				percent?: number;
+				message?: string;
+				finished?: boolean;
+				outcome_unknown?: boolean;
+				idrac_location?: string;
+			};
+			if (d.finished || d.outcome_unknown || d.idrac_location) {
+				api.jobs.all().then((rows) => { jobs = rows; }).catch((e: Error) => { error = e.message; });
+			}
 			if (d.job_id) {
 				const next = new Map(progress);
 				next.set(d.job_id, { percent: d.percent ?? 0, message: d.message ?? '' });
@@ -36,8 +48,13 @@
 
 	async function deleteJob(serverId: string, jobId: string) {
 		if (!confirm('Delete this job? If it has an iDRAC job reference, the appliance also asks iDRAC to remove it. This does not reboot the server.')) return;
-		await api.jobs.delete(serverId, jobId);
-		await load();
+		error = '';
+		try {
+			await api.jobs.delete(serverId, jobId);
+			await load();
+		} catch (e) {
+			error = (e as Error).message;
+		}
 	}
 
 	function formatDate(d: string | null) {
@@ -58,6 +75,7 @@
 		</button>
 	</div>
 
+	{#if error}<p role="alert" class="text-sm text-red-400">{error}</p>{/if}
 	<div class="hidden overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900 md:block">
 		<table class="w-full text-sm">
 			<thead>
@@ -88,6 +106,9 @@
 						<td class="px-5 py-3 text-zinc-400 font-mono text-xs">{job.type}</td>
 						<td class="px-5 py-3">
 							<StatusBadge status={job.status} size="sm" />
+							{#if job.status === 'running' && job.result}
+								<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+							{/if}
 						</td>
 						<td class="px-5 py-3 w-36">
 							{#if job.status === 'running' && prog}
@@ -109,7 +130,9 @@
 						<td class="px-5 py-3 text-zinc-500 text-xs">{formatDate(job.created_at)}</td>
 						<td class="px-5 py-3 text-zinc-500 text-xs">{formatDate(job.finished_at)}</td>
 						<td class="px-5 py-3">
-							{#if job.status !== 'running'}
+							{#if job.outcome_unknown}
+								<DismissUpload {job} onDismiss={load} />
+							{:else if job.status !== 'running'}
 								<button
 									onclick={() => deleteJob(job.server_id, job.id)}
 									class="p-1.5 text-zinc-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg"
@@ -144,6 +167,9 @@
 						<p class="break-all font-mono text-xs text-zinc-500">{job.type}</p>
 					</div>
 					<StatusBadge status={job.status} size="sm" />
+					{#if job.status === 'running' && job.result}
+						<p class="mt-1 max-w-xs text-xs text-amber-300">{job.result}</p>
+					{/if}
 				</div>
 				{#if job.status === 'running' && prog}
 					<div class="mt-4 space-y-1">
@@ -157,7 +183,9 @@
 					<div><dt class="text-zinc-600">Created</dt><dd class="mt-1 text-zinc-400">{formatDate(job.created_at)}</dd></div>
 					<div><dt class="text-zinc-600">Finished</dt><dd class="mt-1 text-zinc-400">{formatDate(job.finished_at)}</dd></div>
 				</dl>
-				{#if job.status !== 'running'}
+				{#if job.outcome_unknown}
+					<DismissUpload {job} onDismiss={load} />
+				{:else if job.status !== 'running'}
 					<button onclick={() => deleteJob(job.server_id, job.id)} class="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-red-500/10 text-sm text-red-400">
 						<Trash2 class="h-4 w-4" /> Delete job
 					</button>

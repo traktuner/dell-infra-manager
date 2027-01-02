@@ -3,6 +3,7 @@ package redfish
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -87,18 +88,22 @@ var catalogClient = &http.Client{
 
 // DownloadCatalog overwrites cachePath with a fresh copy from Dell.
 func DownloadCatalog(catalogURL, cachePath string) error {
-	_, err := downloadCatalog(catalogURL, cachePath, false)
+	_, err := downloadCatalog(context.Background(), catalogURL, cachePath, false)
 	return err
 }
 
 // DownloadCatalogIfModified does a conditional GET. Returns true if the file
 // was updated, false on 304 Not Modified.
 func DownloadCatalogIfModified(catalogURL, cachePath string) (bool, error) {
-	return downloadCatalog(catalogURL, cachePath, true)
+	return RevalidateCatalog(context.Background(), catalogURL, cachePath)
 }
 
-func downloadCatalog(catalogURL, cachePath string, conditional bool) (bool, error) {
-	req, err := http.NewRequest(http.MethodGet, catalogURL, nil)
+func RevalidateCatalog(ctx context.Context, catalogURL, cachePath string) (bool, error) {
+	return downloadCatalog(ctx, catalogURL, cachePath, true)
+}
+
+func downloadCatalog(ctx context.Context, catalogURL, cachePath string, conditional bool) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, catalogURL, nil)
 	if err != nil {
 		return false, err
 	}
@@ -360,15 +365,15 @@ func LoadCatalog(cachePath string) ([]CatalogComponent, error) {
 
 // FilterByModel returns catalog components applicable to a given server model name.
 func FilterByModel(components []CatalogComponent, modelName string) []CatalogComponent {
-	if modelName == "" {
-		return components
+	modelUpper := strings.ToUpper(strings.TrimSpace(modelName))
+	if modelUpper == "" {
+		return nil
 	}
-	modelUpper := strings.ToUpper(modelName)
 	result := make([]CatalogComponent, 0, len(components))
 	for _, c := range components {
 		for _, m := range c.SupportedModels {
-			mu := strings.ToUpper(m)
-			if strings.Contains(mu, modelUpper) || strings.Contains(modelUpper, mu) {
+			mu := strings.ToUpper(strings.TrimSpace(m))
+			if mu != "" && (strings.Contains(mu, modelUpper) || strings.Contains(modelUpper, mu)) {
 				result = append(result, c)
 				break
 			}

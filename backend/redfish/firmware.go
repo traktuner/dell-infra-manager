@@ -3,14 +3,16 @@ package redfish
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 )
 
 type FirmwareCollection struct {
@@ -49,20 +51,19 @@ func (c *Client) GetFirmwareInventory() ([]FirmwareComponent, error) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			var comp FirmwareComponent
-			if err := c.get(path, &comp); err == nil {
-				components[i] = comp
+			if err := c.get(path, &comp); err != nil || comp.ID == "" {
+				id := resourceID(path)
+				comp = FirmwareComponent{ID: id, Name: id, Status: Status{Health: "Unreadable"}}
 			}
+			components[i] = comp
 		}(i, stripBaseURL(ref.ID))
 	}
 	wg.Wait()
 
-	result := make([]FirmwareComponent, 0, len(components))
-	for _, comp := range components {
-		if comp.ID != "" {
-			result = append(result, comp)
-		}
+	if err := c.requestContext().Err(); err != nil {
+		return nil, err
 	}
-	return normalizeFirmwareInventory(result), nil
+	return normalizeFirmwareInventory(components), nil
 }
 
 // normalizeFirmwareInventory removes iDRAC rollback history and collapses
@@ -126,6 +127,10 @@ type UpdateParams struct {
 	RedfishOperationApplyTime string   `json:"@Redfish.OperationApplyTime"`
 }
 
+// ErrFirmwareUploadUnknown means the request may have staged the update even
+// though there is no usable iDRAC job reference.
+var ErrFirmwareUploadUnknown = errors.New("firmware upload outcome unknown")
+
 // UploadFirmware uploads a DUP file and returns the iDRAC job ID from the
 // Location header. It streams the package and still sends Content-Length,
 // which avoids holding a second full firmware image in a small LXC appliance.
@@ -171,23 +176,36 @@ func (c *Client) UploadFirmware(filename string, fileData io.Reader, fileSize in
 	body := io.MultiReader(&prefix, fileData, strings.NewReader(suffix))
 	contentLength := int64(prefix.Len()) + fileSize + int64(len(suffix))
 
-	resp, err := c.postWithLengthAndTimeout(
-		"/UpdateService/MultipartUpload", body, contentType, contentLength, 30*time.Minute,
-	)
+	var sent atomic.Bool
+	ctx := httptrace.WithClientTrace(c.requestContext(), &httptrace.ClientTrace{
+		WroteHeaders: func() { sent.Store(true) },
+	})
+	req, err := c.newPOST(ctx, "/UpdateService/MultipartUpload", body, contentType, contentLength)
 	if err != nil {
+		return "", err
+	}
+	resp, err := c.uploadClient.Do(req)
+	if err != nil {
+		if sent.Load() {
+			return "", fmt.Errorf("%w: %w", ErrFirmwareUploadUnknown, err)
+		}
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("upload failed (%d): %s", resp.StatusCode, string(b))
+		// Only a definitive client rejection is safe to release. A proxy
+		// timeout or server error can follow successful staging.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+			return "", fmt.Errorf("upload rejected (%d): %s", resp.StatusCode, string(b))
+		}
+		return "", fmt.Errorf("%w: upload returned HTTP %d", ErrFirmwareUploadUnknown, resp.StatusCode)
 	}
 
-	location := resp.Header.Get("Location")
-	if location == "" {
-		return "", fmt.Errorf("no Location header in firmware upload response")
+	location, err := c.jobLocation(resp.Header.Get("Location"))
+	if err != nil || len(resp.Header.Values("Location")) != 1 {
+		return "", fmt.Errorf("%w: missing or invalid firmware job location", ErrFirmwareUploadUnknown)
 	}
-	// Extract job ID from e.g. /redfish/v1/TaskService/Tasks/JID_xxx
 	return location, nil
 }
