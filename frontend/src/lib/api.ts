@@ -150,9 +150,9 @@ export const api = {
 		/** Clears stored credentials so next enable rotates the iDRAC password. */
 		reset: (id: string) => request<{ ok: boolean }>('POST', `/servers/${id}/vnc/reset`),
 		/** Builds the WebSocket URL for the VNC proxy (not a fetch call). */
-		proxyUrl: (id: string, token: string): string => {
+		proxyUrl: (id: string): string => {
 			const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-			return `${proto}//${location.host}/api/v1/servers/${id}/vnc/proxy?token=${encodeURIComponent(token)}`;
+			return `${proto}//${location.host}/api/v1/servers/${id}/vnc/proxy`;
 		}
 	},
 	dashboard: () => request<Dashboard>('GET', '/dashboard'),

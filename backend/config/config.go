@@ -2,6 +2,7 @@ package config
 
 import (
 	"log"
+	"strings"
 
 	"github.com/spf13/viper"
 )
@@ -40,20 +41,19 @@ type SecurityConfig struct {
 }
 
 type PollingConfig struct {
-	SystemIntervalSeconds    int `mapstructure:"system_interval_seconds"`
-	ThermalIntervalSeconds   int `mapstructure:"thermal_interval_seconds"`
-	PowerIntervalSeconds     int `mapstructure:"power_interval_seconds"`
-	BiosIntervalHours        int `mapstructure:"bios_interval_hours"`
-	FirmwareIntervalHours    int `mapstructure:"firmware_interval_hours"`
-	StorageIntervalMinutes   int `mapstructure:"storage_interval_minutes"`
-	JobQueueIntervalSeconds  int `mapstructure:"job_queue_interval_seconds"`
-	CatalogUpdateHour        int `mapstructure:"catalog_update_hour"`
-	SSEReconnectMaxRetries   int `mapstructure:"sse_reconnect_max_retries"`
+	SystemIntervalSeconds   int `mapstructure:"system_interval_seconds"`
+	ThermalIntervalSeconds  int `mapstructure:"thermal_interval_seconds"`
+	PowerIntervalSeconds    int `mapstructure:"power_interval_seconds"`
+	BiosIntervalHours       int `mapstructure:"bios_interval_hours"`
+	FirmwareIntervalHours   int `mapstructure:"firmware_interval_hours"`
+	StorageIntervalMinutes  int `mapstructure:"storage_interval_minutes"`
+	JobQueueIntervalSeconds int `mapstructure:"job_queue_interval_seconds"`
+	CatalogUpdateHour       int `mapstructure:"catalog_update_hour"`
 }
 
 type DellConfig struct {
-	CatalogURL  string `mapstructure:"url"`
-	CachePath   string `mapstructure:"cache_path"`
+	CatalogURL string `mapstructure:"url"`
+	CachePath  string `mapstructure:"cache_path"`
 }
 
 func Load() *Config {
@@ -62,6 +62,7 @@ func Load() *Config {
 	viper.AddConfigPath("/data")
 	viper.AddConfigPath(".")
 
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	viper.AutomaticEnv()
 
 	setDefaults()
@@ -90,7 +91,6 @@ func setDefaults() {
 	viper.SetDefault("polling.storage_interval_minutes", 10)
 	viper.SetDefault("polling.job_queue_interval_seconds", 15)
 	viper.SetDefault("polling.catalog_update_hour", 3)
-	viper.SetDefault("polling.sse_reconnect_max_retries", 5)
 	viper.SetDefault("dell_catalog.url", "https://downloads.dell.com/catalog/Catalog.xml.gz")
 	viper.SetDefault("dell_catalog.cache_path", "/data/catalog.xml.gz")
 	viper.SetDefault("auth.enabled", false)

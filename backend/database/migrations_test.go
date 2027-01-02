@@ -1,0 +1,75 @@
+package database
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/jmoiron/sqlx"
+)
+
+func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	legacy, err := sqlx.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.Exec(`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"001_initial.sql", "002_jobs.sql", "004_vnc.sql", "005_notifications.sql"} {
+		script, err := migrations.ReadFile("migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacy.Exec(string(script)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacy.Exec(`INSERT INTO schema_migrations (name) VALUES (?)`, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, query := range []string{
+		`INSERT INTO servers (id, name, hostname, username, password) VALUES ('old','fixture','fixture.invalid','fixture','fixture')`,
+		`INSERT INTO server_cache (server_id, status, bios_json) VALUES ('old','online','{"fixture":true}')`,
+		`INSERT INTO jobs (id, server_id, type, status, idrac_job_id) VALUES ('job','old','firmware_update','running','JID_staged')`,
+	} {
+		if _, err := legacy.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var tlsVerify bool
+	if err := db.Get(&tlsVerify, `SELECT tls_verify FROM servers WHERE id='old'`); err != nil || tlsVerify {
+		t.Fatalf("legacy TLS setting changed: verify=%v, %v", tlsVerify, err)
+	}
+	var bios string
+	var fetched *int64
+	if err := db.QueryRow(`SELECT bios_json, bios_fetched_at FROM server_cache WHERE server_id='old'`).Scan(&bios, &fetched); err != nil ||
+		bios != `{"fixture":true}` || fetched != nil {
+		t.Fatalf("migration did not preserve legacy BIOS data as expired, %v", err)
+	}
+	var status, idrac string
+	if err := db.QueryRow(`SELECT status, idrac_job_id FROM jobs WHERE id='job'`).Scan(&status, &idrac); err != nil ||
+		status != "running" || idrac != "JID_staged" {
+		t.Fatalf("migration changed existing staged job, %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO console_host_keys VALUES ('old','fixture.invalid:22','fixture')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM servers WHERE id='old'`); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.Get(&count, `SELECT COUNT(*) FROM console_host_keys`); err != nil || count != 0 {
+		t.Fatalf("deleting server left a host key row: count=%d, %v", count, err)
+	}
+}

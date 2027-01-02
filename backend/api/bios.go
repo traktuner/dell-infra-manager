@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dell-infra-manager/backend/database"
 	"github.com/dell-infra-manager/backend/models"
+	"github.com/dell-infra-manager/backend/redfish"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
@@ -14,59 +16,53 @@ import (
 type BiosHandler struct {
 	db  *sqlx.DB
 	hub *Hub
+	ttl time.Duration
 }
 
-func NewBiosHandler(db *sqlx.DB, hub *Hub) *BiosHandler {
-	return &BiosHandler{db: db, hub: hub}
+func NewBiosHandler(db *sqlx.DB, hub *Hub, intervalHours int) *BiosHandler {
+	return &BiosHandler{db: db, hub: hub, ttl: time.Duration(intervalHours) * time.Hour}
 }
 
 func (h *BiosHandler) GetBios(c *gin.Context) {
-	id := c.Param("id")
-	var val *string
-	row := h.db.QueryRow(`SELECT bios_json FROM server_cache WHERE server_id = ?`, id)
-	if err := row.Scan(&val); err != nil || val == nil {
-		// cache miss — fetch live
-		client, err := buildClient(h.db, id)
-		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
-			return
-		}
-		bios, err := client.GetBios()
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
-		}
-		data, _ := json.Marshal(bios)
-		s := string(data)
-		h.db.Exec(`UPDATE server_cache SET bios_json = ? WHERE server_id = ?`, s, id)
-		c.Data(http.StatusOK, "application/json", data)
-		return
-	}
-	c.Data(http.StatusOK, "application/json", []byte(*val))
+	h.getCached(c, "bios", func(client *redfish.Client) (any, error) { return client.GetBios() })
 }
 
 func (h *BiosHandler) GetBiosRegistry(c *gin.Context) {
+	h.getCached(c, "bios_registry", func(client *redfish.Client) (any, error) { return client.GetBiosRegistry() })
+}
+
+func (h *BiosHandler) getCached(c *gin.Context, field string, fetch func(*redfish.Client) (any, error)) {
 	id := c.Param("id")
+	ctx := c.Request.Context()
 	var val *string
-	row := h.db.QueryRow(`SELECT bios_registry_json FROM server_cache WHERE server_id = ?`, id)
-	if err := row.Scan(&val); err != nil || val == nil {
-		client, err := buildClient(h.db, id)
-		if err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
-			return
-		}
-		reg, err := client.GetBiosRegistry()
-		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-			return
-		}
-		data, _ := json.Marshal(reg)
-		s := string(data)
-		h.db.Exec(`UPDATE server_cache SET bios_registry_json = ? WHERE server_id = ?`, s, id)
-		c.Data(http.StatusOK, "application/json", data)
+	var fetchedAt *int64
+	var generation int
+	row := h.db.QueryRowContext(ctx, `SELECT `+field+`_json, `+field+`_fetched_at, bios_generation
+		FROM server_cache WHERE server_id=?`, id)
+	if err := row.Scan(&val, &fetchedAt, &generation); err == nil && val != nil && fetchedAt != nil &&
+		*fetchedAt <= time.Now().Unix() && time.Since(time.Unix(*fetchedAt, 0)) < h.ttl {
+		c.Data(http.StatusOK, "application/json", []byte(*val))
 		return
 	}
-	c.Data(http.StatusOK, "application/json", []byte(*val))
+
+	client, err := buildClient(h.db, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
+		return
+	}
+	value, err := fetch(client.WithContext(ctx))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not encode BIOS data"})
+		return
+	}
+	_, _ = h.db.ExecContext(ctx, `UPDATE server_cache SET `+field+`_json=?, `+field+`_fetched_at=?
+		WHERE server_id=? AND bios_generation=?`, string(data), time.Now().Unix(), id, generation)
+	c.Data(http.StatusOK, "application/json", data)
 }
 
 func (h *BiosHandler) SetBiosSettings(c *gin.Context) {
@@ -84,13 +80,19 @@ func (h *BiosHandler) SetBiosSettings(c *gin.Context) {
 		return
 	}
 
+	release, ok := lockJobQueue(c, id)
+	if !ok {
+		return
+	}
+	defer release()
+
 	client, err := buildClient(h.db, id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
 		return
 	}
 
-	location, err := client.SetBiosAttributes(req.Attributes, req.ApplyTime)
+	location, err := client.WithContext(c.Request.Context()).SetBiosAttributes(req.Attributes, req.ApplyTime)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -103,13 +105,31 @@ func (h *BiosHandler) SetBiosSettings(c *gin.Context) {
 	})
 	jobID := uuid.New().String()
 	now := time.Now()
-	h.db.Exec(`INSERT INTO jobs (id, server_id, type, status, payload, idrac_job_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		jobID, id, string(models.JobTypeBiosConfig), string(models.JobStatusQueued),
-		string(payload), location, now)
+	if err := h.recordBiosJob(id, jobID, string(payload), location, now); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "iDRAC accepted the BIOS change, but its local job could not be saved"})
+		return
+	}
 
 	h.hub.Emit("bios_job_created", id, gin.H{"job_id": jobID, "idrac_location": location})
 	c.JSON(http.StatusAccepted, gin.H{"job_id": jobID, "idrac_location": location})
+}
+
+func (h *BiosHandler) recordBiosJob(id, jobID, payload, location string, createdAt time.Time) error {
+	tx, err := h.db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`INSERT INTO jobs (id, server_id, type, status, payload, idrac_job_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		jobID, id, models.JobTypeBiosConfig, models.JobStatusQueued, payload, location, createdAt)
+	if err != nil {
+		return err
+	}
+	if err := database.InvalidateBIOS(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (h *BiosHandler) GetPending(c *gin.Context) {

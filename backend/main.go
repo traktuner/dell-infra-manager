@@ -48,6 +48,7 @@ func main() {
 
 	// Notifier (SMTP) — settings live in DB, single instance reused everywhere.
 	notif := notifier.New(db)
+	go notif.Run(ctx)
 
 	// Background workers
 	pool := worker.New(db, hub, cfg, notif)

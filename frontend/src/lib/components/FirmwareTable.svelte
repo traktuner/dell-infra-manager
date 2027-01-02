@@ -33,7 +33,7 @@
 	const visibleComponents = $derived(
 		!checked || showAll ? components : components.filter((c) => {
 			const status = comparisonFor(c)?.comparison_status;
-			return status === 'outdated' || status === 'unknown';
+			return c.Status?.Health === 'Unreadable' || status === 'outdated' || status === 'unknown';
 		})
 	);
 
@@ -61,7 +61,7 @@
 		<div class="text-xs text-zinc-500">
 			{#if !checked}
 				<span>Firmware has not been compared with the Dell catalog.</span>
-			{:else if outdatedCount === 0 && unknownCount === 0}
+			{:else if outdatedCount === 0 && unknownCount === 0 && !components.some((c) => c.Status?.Health === 'Unreadable')}
 					<span class="flex items-center gap-1.5 text-emerald-500">
 						<Check class="w-3.5 h-3.5" /> All firmware up to date ({components.length} components)
 					</span>
@@ -108,7 +108,7 @@
 						{@const isOutdated = upd?.outdated ?? false}
 						<tr class="hover:bg-zinc-900/50 {isOutdated ? 'bg-amber-500/5' : ''}">
 							<td class="py-3 pr-4 text-zinc-200 font-medium">{comp.Name}</td>
-							<td class="py-3 pr-4 text-zinc-400 font-mono text-xs">{comp.Version}</td>
+							<td class="py-3 pr-4 text-zinc-400 font-mono text-xs">{comp.Version || '—'}</td>
 							<td class="py-3 pr-4 font-mono text-xs">
 									{#if upd?.matched}
 									<span class={isOutdated ? 'text-amber-400' : 'text-zinc-400'}>{upd.available_version}</span>
@@ -120,7 +120,9 @@
 								{upd?.release_date ?? '—'}
 							</td>
 							<td class="py-3 pr-4">
-								{#if isOutdated}
+								{#if comp.Status?.Health === 'Unreadable'}
+									<StatusBadge status="Unreadable" size="sm" />
+								{:else if isOutdated}
 									<StatusBadge status="Warning" size="sm" />
 									{:else if upd?.comparison_status === 'current'}
 										<span class="flex items-center gap-1 text-emerald-500 text-xs">
@@ -161,7 +163,9 @@
 					<div class="flex items-start justify-between gap-3">
 						<h4 class="min-w-0 break-words text-sm font-medium text-zinc-200">{comp.Name}</h4>
 						<div class="shrink-0">
-							{#if isOutdated}
+							{#if comp.Status?.Health === 'Unreadable'}
+									<StatusBadge status="Unreadable" size="sm" />
+								{:else if isOutdated}
 								<StatusBadge status="Warning" size="sm" />
 							{:else if upd?.comparison_status === 'current'}
 								<span class="flex items-center gap-1 text-xs text-emerald-500"><Check class="h-3 w-3" /> Up to date</span>
@@ -173,7 +177,7 @@
 						</div>
 					</div>
 					<dl class="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
-						<div><dt class="text-zinc-600">Installed</dt><dd class="mt-0.5 break-all font-mono text-zinc-400">{comp.Version}</dd></div>
+						<div><dt class="text-zinc-600">Installed</dt><dd class="mt-0.5 break-all font-mono text-zinc-400">{comp.Version || '—'}</dd></div>
 						<div><dt class="text-zinc-600">Available</dt><dd class="mt-0.5 break-all font-mono {isOutdated ? 'text-amber-400' : 'text-zinc-400'}">{upd?.matched ? upd.available_version : '—'}</dd></div>
 						<div class="col-span-2"><dt class="text-zinc-600">Release</dt><dd class="mt-0.5 text-zinc-500">{upd?.release_date ?? '—'}</dd></div>
 					</dl>

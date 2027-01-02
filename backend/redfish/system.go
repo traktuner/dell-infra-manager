@@ -24,10 +24,10 @@ type SystemInfo struct {
 	// (not part of the Redfish System object). Marshaled into system_json
 	// so the frontend can show DDR4 2933 MHz / Xeon Gold etc. without an
 	// extra round-trip per server.
-	MemoryType      string `json:"MemoryType,omitempty"`
-	MemorySpeedMHz  int    `json:"MemorySpeedMHz,omitempty"`
-	CoresPerCPU     int    `json:"CoresPerCPU,omitempty"`
-	ThreadsPerCPU   int    `json:"ThreadsPerCPU,omitempty"`
+	MemoryType     string `json:"MemoryType,omitempty"`
+	MemorySpeedMHz int    `json:"MemorySpeedMHz,omitempty"`
+	CoresPerCPU    int    `json:"CoresPerCPU,omitempty"`
+	ThreadsPerCPU  int    `json:"ThreadsPerCPU,omitempty"`
 }
 
 func (c *Client) GetSystem() (*SystemInfo, error) {
@@ -36,6 +36,11 @@ func (c *Client) GetSystem() (*SystemInfo, error) {
 		return nil, err
 	}
 
+	return &s, nil
+}
+
+// ReadSystemHardware fills the fields that only change when hardware changes.
+func (c *Client) ReadSystemHardware(s *SystemInfo) {
 	// Best-effort enrichment: find the first populated DIMM for memory type/speed.
 	// Probe up to 8 slots sequentially — first slot is usually populated, so
 	// this is typically a single extra round-trip.
@@ -81,5 +86,4 @@ func (c *Client) GetSystem() (*SystemInfo, error) {
 		}
 	}
 
-	return &s, nil
 }

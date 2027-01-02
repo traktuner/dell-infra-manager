@@ -43,7 +43,7 @@ func NewFirmwareHandler(db *sqlx.DB, hub *Hub, cfg *config.Config) *FirmwareHand
 // a signal to force a fresh inventory poll so catalog matching has real data.
 func missingSoftwareIds(comps []redfish.FirmwareComponent) bool {
 	for _, c := range comps {
-		if c.SoftwareId == "" {
+		if c.SoftwareId == "" && c.Status.Health != "Unreadable" {
 			return true
 		}
 	}

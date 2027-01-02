@@ -64,6 +64,16 @@ func CompareInventory(installed []FirmwareComponent, catalog []CatalogComponent,
 			Updateable:       inst.Updateable,
 			ComparisonStatus: "unknown",
 		}
+		if inst.Status.Health == "Unreadable" {
+			row.Reason = "iDRAC firmware inventory entry could not be read"
+			out = append(out, row)
+			continue
+		}
+		if strings.TrimSpace(model) == "" {
+			row.Reason = "iDRAC server model is unknown"
+			out = append(out, row)
+			continue
+		}
 		if strings.TrimSpace(inst.SoftwareId) == "" {
 			row.Reason = "iDRAC did not report a SoftwareId for this inventory item"
 			out = append(out, row)

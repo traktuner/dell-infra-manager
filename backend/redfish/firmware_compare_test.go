@@ -59,12 +59,12 @@ func TestCompareInventoryPreservesDuplicateNames(t *testing.T) {
 
 func TestCompareInventorySelectsNewestCatalogDate(t *testing.T) {
 	catalog := []CatalogComponent{
-		{Name: "BIOS", Version: "2.0", DateTime: "2026-03-18T10:00:00Z", ComponentIDs: []string{"159"}},
-		{Name: "BIOS", Version: "3.0", DateTime: "2026-11-02T10:00:00Z", ComponentIDs: []string{"159"}},
+		{Name: "BIOS", Version: "2.0", DateTime: "2026-03-18T10:00:00Z", ComponentIDs: []string{"159"}, SupportedModels: []string{"PowerEdge R750"}},
+		{Name: "BIOS", Version: "3.0", DateTime: "2026-11-02T10:00:00Z", ComponentIDs: []string{"159"}, SupportedModels: []string{"PowerEdge R750"}},
 	}
 	got := CompareInventory([]FirmwareComponent{{
 		ID: "Installed-BIOS", Name: "BIOS", Version: "1.0", SoftwareId: "159", Updateable: true,
-	}}, catalog, "")
+	}}, catalog, "PowerEdge R750")
 	if len(got) != 1 || got[0].AvailableVersion != "3.0" {
 		t.Fatalf("unexpected comparison: %#v", got)
 	}
@@ -72,7 +72,7 @@ func TestCompareInventorySelectsNewestCatalogDate(t *testing.T) {
 
 func TestCompareInventoryIgnoresFirmwareHistoryFromExistingCache(t *testing.T) {
 	catalog := []CatalogComponent{{
-		Name: "BIOS", Version: "2.27.0", ComponentIDs: []string{"159"},
+		Name: "BIOS", Version: "2.27.0", ComponentIDs: []string{"159"}, SupportedModels: []string{"PowerEdge R750"},
 	}}
 	installed := []FirmwareComponent{
 		{ID: "Current-159-2.27.0__BIOS.Setup.1-1", Name: "BIOS", Version: "2.27.0", SoftwareId: "159", Updateable: true},
@@ -80,8 +80,17 @@ func TestCompareInventoryIgnoresFirmwareHistoryFromExistingCache(t *testing.T) {
 		{ID: "Previous-159-2.26.1__BIOS.Setup.1-1", Name: "BIOS", Version: "2.26.1", SoftwareId: "159", Updateable: true},
 	}
 
-	got := CompareInventory(installed, catalog, "")
+	got := CompareInventory(installed, catalog, "PowerEdge R750")
 	if len(got) != 1 || got[0].InventoryID != "Installed-159-2.27.0__BIOS.Setup.1-1" || got[0].ComparisonStatus != "current" {
 		t.Fatalf("unexpected normalized comparison: %#v", got)
+	}
+}
+
+func TestUnknownModelDoesNotMatchAnotherServersFirmware(t *testing.T) {
+	installed := []FirmwareComponent{{ID: "BIOS", SoftwareId: "159", Version: "1.0", Updateable: true}}
+	catalog := []CatalogComponent{{ComponentIDs: []string{"159"}, SupportedModels: []string{"PowerEdge XE7745"}, Version: "2.0"}}
+	got := CompareInventory(installed, catalog, "  ")
+	if len(got) != 1 || got[0].Matched || got[0].Outdated || got[0].ComparisonStatus != "unknown" {
+		t.Fatalf("unknown server model unexpectedly had a catalog match: %#v", got)
 	}
 }

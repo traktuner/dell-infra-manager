@@ -89,9 +89,9 @@
 	function startVNC() {
 		if (!vncContainer || !RFB) return;
 
-		const url = api.vnc.proxyUrl(serverId!, vncToken);
+		const url = api.vnc.proxyUrl(serverId!);
 
-		rfb = new RFB(vncContainer, url, { wsProtocols: ['binary'] });
+		rfb = new RFB(vncContainer, url, { wsProtocols: ['binary', `vnc.${vncToken}`] });
 		rfb.scaleViewport = true;
 		rfb.resizeSession = true;
 		rfb.clipViewport  = false;
@@ -121,7 +121,8 @@
 	async function fetchVNCPassword(): Promise<string | null> {
 		try {
 			const res = await fetch(
-				`/api/v1/servers/${serverId}/vnc/password?token=${encodeURIComponent(vncToken)}`
+				`/api/v1/servers/${serverId}/vnc/password`,
+				{ headers: { 'X-VNC-Token': vncToken } }
 			);
 			if (!res.ok) return null;
 			const { password } = await res.json();

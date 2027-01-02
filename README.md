@@ -43,6 +43,17 @@ and run from any directory containing a writable `data/` folder.
 - Bulk power actions and bulk firmware updates across the fleet
 - WebSocket push for thermal / job status / power-state changes
 
+## iDRAC connection security
+
+Enable **Verify TLS Certificate** for each iDRAC that presents a certificate
+trusted by the appliance and matching the configured hostname. The option
+remains off by default for existing and factory-configured iDRAC certificates.
+
+The SSH console stores the host key fingerprint on first contact. Make the first
+connection on a trusted network. After a legitimate host key change, verify the
+new key on the iDRAC and remove the saved fingerprint for that hostname from
+`console_host_keys` in the appliance database before reconnecting.
+
 ## Build from source
 
 ```bash

@@ -49,20 +49,19 @@ func (c *Client) GetFirmwareInventory() ([]FirmwareComponent, error) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			var comp FirmwareComponent
-			if err := c.get(path, &comp); err == nil {
-				components[i] = comp
+			if err := c.get(path, &comp); err != nil || comp.ID == "" {
+				id := resourceID(path)
+				comp = FirmwareComponent{ID: id, Name: id, Status: Status{Health: "Unreadable"}}
 			}
+			components[i] = comp
 		}(i, stripBaseURL(ref.ID))
 	}
 	wg.Wait()
 
-	result := make([]FirmwareComponent, 0, len(components))
-	for _, comp := range components {
-		if comp.ID != "" {
-			result = append(result, comp)
-		}
+	if err := c.requestContext().Err(); err != nil {
+		return nil, err
 	}
-	return normalizeFirmwareInventory(result), nil
+	return normalizeFirmwareInventory(components), nil
 }
 
 // normalizeFirmwareInventory removes iDRAC rollback history and collapses

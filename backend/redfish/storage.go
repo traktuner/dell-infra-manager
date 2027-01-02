@@ -1,6 +1,9 @@
 package redfish
 
-import "sync"
+import (
+	"path"
+	"sync"
+)
 
 type StorageCollection struct {
 	Members []ODataRef `json:"Members"`
@@ -84,7 +87,11 @@ func (c *Client) GetStorage() ([]StorageDetail, error) {
 	for _, ref := range col.Members {
 		ctrlPath := stripBaseURL(ref.ID)
 		var ctrl StorageController
-		if err := c.get(ctrlPath, &ctrl); err != nil {
+		if err := c.get(ctrlPath, &ctrl); err != nil || ctrl.ID == "" {
+			id := resourceID(ctrlPath)
+			result = append(result, StorageDetail{Controller: StorageController{
+				ID: id, Name: id, Status: Status{Health: "Unreadable"},
+			}})
 			continue
 		}
 		detail := StorageDetail{Controller: ctrl}
@@ -101,17 +108,15 @@ func (c *Client) GetStorage() ([]StorageDetail, error) {
 					sem <- struct{}{}
 					defer func() { <-sem }()
 					var d Drive
-					if err := c.get(path, &d); err == nil {
-						drives[i] = d
+					if err := c.get(path, &d); err != nil || d.ID == "" {
+						id := resourceID(path)
+						d = Drive{ID: id, Name: id, Status: Status{Health: "Unreadable"}}
 					}
+					drives[i] = d
 				}(i, stripBaseURL(dRef.ID))
 			}
 			wg.Wait()
-			for _, d := range drives {
-				if d.ID != "" {
-					detail.Drives = append(detail.Drives, d)
-				}
-			}
+			detail.Drives = drives
 		}
 
 		// Volumes — ctrl.Volumes is a single ref to a Collection, walk it.
@@ -144,7 +149,17 @@ func (c *Client) GetStorage() ([]StorageDetail, error) {
 
 		result = append(result, detail)
 	}
+	if err := c.requestContext().Err(); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+func resourceID(ref string) string {
+	if id := path.Base(ref); id != "." && id != "/" {
+		return id
+	}
+	return "Unknown resource"
 }
 
 // stripBaseURL strips the /redfish/v1 prefix from @odata.id references

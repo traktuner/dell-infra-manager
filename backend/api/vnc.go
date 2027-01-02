@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"log"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -28,16 +30,16 @@ func NewVNCHandler(db *sqlx.DB) *VNCHandler {
 
 const defaultVNCPort = 5901
 
-// vncTokenSecret derives a server-binding secret from the encrypted VNC password.
+// mintToken binds the token to the server and its encrypted VNC password.
 // Tokens are short and stateless: base64(serverID + ":" + encryptedPassword).
 // The encrypted password rotates whenever we (re)configure VNC, which invalidates
 // older tokens automatically.
 func mintToken(serverID, encPass string) string {
-	return base64.URLEncoding.EncodeToString([]byte(serverID + ":" + encPass))
+	return base64.RawURLEncoding.EncodeToString([]byte(serverID + ":" + encPass))
 }
 
 func verifyToken(token, serverID, encPass string) bool {
-	return token == mintToken(serverID, encPass)
+	return subtle.ConstantTimeCompare([]byte(token), []byte(mintToken(serverID, encPass))) == 1
 }
 
 func generatePassword(length int) string {
@@ -133,7 +135,9 @@ func (h *VNCHandler) Reset(c *gin.Context) {
 // (so rotation invalidates old tokens).
 func (h *VNCHandler) Password(c *gin.Context) {
 	id := c.Param("id")
-	token := c.Query("token")
+	token := c.GetHeader("X-VNC-Token")
+	c.Request.Header.Del("X-VNC-Token")
+	c.Header("Cache-Control", "no-store")
 
 	var s models.Server
 	if err := h.db.Get(&s, `SELECT * FROM servers WHERE id = ?`, id); err != nil {
@@ -156,7 +160,21 @@ func (h *VNCHandler) Password(c *gin.Context) {
 // the iDRAC VNC TCP port. The RFB handshake is end-to-end opaque to us.
 func (h *VNCHandler) Proxy(c *gin.Context) {
 	id := c.Param("id")
-	token := c.Query("token")
+	var token string
+	var protocols []string
+	for _, header := range c.Request.Header.Values("Sec-WebSocket-Protocol") {
+		for _, protocol := range strings.Split(header, ",") {
+			protocol = strings.TrimSpace(protocol)
+			if value, ok := strings.CutPrefix(protocol, "vnc."); ok {
+				token = value
+			} else {
+				protocols = append(protocols, protocol)
+			}
+		}
+	}
+
+	// Give the upgrader only the protocol names it can select.
+	c.Request.Header.Set("Sec-WebSocket-Protocol", strings.Join(protocols, ", "))
 
 	var s models.Server
 	if err := h.db.Get(&s, `SELECT * FROM servers WHERE id = ?`, id); err != nil {
@@ -174,15 +192,15 @@ func (h *VNCHandler) Proxy(c *gin.Context) {
 	}
 	addr := net.JoinHostPort(s.Hostname, strconv.Itoa(port))
 
-	tcpConn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	tcpConn, err := dialer.DialContext(c.Request.Context(), "tcp", addr)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "VNC TCP: " + err.Error()})
 		return
 	}
 
 	wsConn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-		Subprotocols:       []string{"binary"},
+		Subprotocols: []string{"binary"},
 	})
 	if err != nil {
 		tcpConn.Close()

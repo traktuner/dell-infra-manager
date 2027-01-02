@@ -2,9 +2,12 @@ package redfish
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
+	"path"
 	"sort"
 )
 
@@ -42,48 +45,79 @@ func (c *Client) GetJobs() ([]IDRACJob, error) {
 	return col.Members, nil
 }
 
-func (c *Client) GetJob(jid string) (*IDRACJob, error) {
+var ErrJobGone = errors.New("iDRAC no longer lists this job")
+
+const jobPath = "/Managers/iDRAC.Embedded.1/Jobs/"
+
+func jobPathFromLocation(location string) (string, error) {
+	u, err := url.Parse(location)
+	if err != nil {
+		return "", fmt.Errorf("invalid iDRAC job location: %w", err)
+	}
+	id := path.Base(u.Path)
+	if id == "." || id == "/" || id == ".." {
+		return "", errors.New("missing iDRAC job ID")
+	}
+	return jobPath + url.PathEscape(id), nil
+}
+
+func (c *Client) GetJob(location string) (*IDRACJob, error) {
+	path, err := jobPathFromLocation(location)
+	if err != nil {
+		return nil, err
+	}
 	var j IDRACJob
-	if err := c.get("/Managers/iDRAC.Embedded.1/Jobs/"+jid, &j); err != nil {
+	if err := c.get(path, &j); err != nil {
+		var status *statusError
+		if errors.As(err, &status) && status.code == http.StatusNotFound {
+			return nil, ErrJobGone
+		}
 		return nil, err
 	}
 	return &j, nil
 }
 
-func (c *Client) DeleteJob(jid string) error {
-	resp, err := c.delete("/Managers/iDRAC.Embedded.1/Jobs/" + jid)
+func (c *Client) DeleteJob(location string) error {
+	path, err := jobPathFromLocation(location)
+	if err != nil {
+		return err
+	}
+	resp, err := c.delete(path)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("delete job failed (%d): %s", resp.StatusCode, string(b))
+		return fmt.Errorf("delete job was not confirmed (%d): %s", resp.StatusCode, string(b))
 	}
 	return nil
 }
 
-func (c *Client) ClearJobQueue(jobIDs []string) error {
-	if len(jobIDs) == 0 {
-		jobIDs = []string{"JID_CLEARALL"}
-	}
-	body, _ := json.Marshal(map[string][]string{"JobIDs": jobIDs})
+func (c *Client) ClearJobQueue() error {
+	body := bytes.NewBufferString(`{"JobID":"JID_CLEARALL"}`)
 	resp, err := c.post(
-		"/Managers/iDRAC.Embedded.1/Actions/Oem/DellManager.ClearJobQueue",
-		bytes.NewReader(body), "application/json",
+		"/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue",
+		body, "application/json",
 	)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("clear job queue failed (%d): %s", resp.StatusCode, string(b))
+		return fmt.Errorf("clear job queue was not confirmed (%d): %s", resp.StatusCode, string(b))
 	}
 	return nil
 }
 
 // IsJobDone returns true for terminal states.
 func IsJobDone(state string) bool {
-	return state == "Completed" || state == "Failed"
+	switch state {
+	case "Completed", "CompletedWithErrors", "Failed", "RebootFailed",
+		"Canceled", "Cancelled", "Killed", "Exception", "Invalid", "Removed":
+		return true
+	default:
+		return false
+	}
 }

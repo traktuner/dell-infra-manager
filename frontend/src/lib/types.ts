@@ -15,10 +15,6 @@ export interface ServerCache {
 	system_json: string | null;
 	thermal_json: string | null;
 	power_json: string | null;
-	firmware_json: string | null;
-	storage_json: string | null;
-	bios_json: string | null;
-	virtualmedia_json: string | null;
 	last_seen: string | null;
 	status: 'online' | 'offline' | 'error' | 'unknown';
 }

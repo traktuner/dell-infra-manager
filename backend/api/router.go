@@ -11,11 +11,20 @@ import (
 )
 
 func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, staticFiles fs.FS) *gin.Engine {
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
+	originProtection := http.NewCrossOriginProtection()
+	r.Use(func(c *gin.Context) {
+		if err := originProtection.Check(c.Request); err != nil {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin request denied"})
+			return
+		}
+		c.Next()
+	})
 
 	servers := NewServerHandler(db, hub)
 	actions := NewActionHandler(db, hub)
-	bios := NewBiosHandler(db, hub)
+	bios := NewBiosHandler(db, hub, cfg.Polling.BiosIntervalHours)
 	vm := NewVirtualMediaHandler(db, hub)
 	fw := NewFirmwareHandler(db, hub, cfg)
 	storage := NewStorageHandler(db)
@@ -109,7 +118,7 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 	}
 
 	// WebSocket
-	r.GET("/ws", hub.HandleWS)
+	r.GET("/ws", AuthMiddleware(cfg.Auth), hub.HandleWS)
 
 	// Serve embedded SvelteKit SPA — static assets directly, unknown paths → index.html
 	sub, _ := fs.Sub(staticFiles, "frontend/dist")

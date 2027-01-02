@@ -1,22 +1,33 @@
 package redfish
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 )
 
 type Client struct {
+	ctx        context.Context
 	baseURL    string
 	username   string
 	password   string
 	httpClient *http.Client
 }
 
-func NewClient(hostname string, port int, username, password string, tlsVerify bool) *Client {
+// Redfish uses per-request Basic authentication. Keep its credentials on the
+// handle while the HTTP clients reuse connections per endpoint and TLS policy.
+var (
+	verifiedHTTPClient   = newHTTPClient(true)
+	unverifiedHTTPClient = newHTTPClient(false)
+)
+
+func newHTTPClient(tlsVerify bool) *http.Client {
 	transport := &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: !tlsVerify}, //nolint:gosec
 		ForceAttemptHTTP2:     true,
@@ -26,19 +37,50 @@ func NewClient(hostname string, port int, username, password string, tlsVerify b
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+}
+
+func NewClient(hostname string, port int, username, password string, tlsVerify bool) *Client {
+	httpClient := unverifiedHTTPClient
+	if tlsVerify {
+		httpClient = verifiedHTTPClient
+	}
 	return &Client{
-		baseURL:  fmt.Sprintf("https://%s:%d/redfish/v1", hostname, port),
-		username: username,
-		password: password,
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   30 * time.Second,
-		},
+		ctx:        context.Background(),
+		baseURL:    "https://" + net.JoinHostPort(hostname, strconv.Itoa(port)) + "/redfish/v1",
+		username:   username,
+		password:   password,
+		httpClient: httpClient,
 	}
 }
 
+// WithContext binds requests made by the returned handle to ctx without
+// changing another caller's context or connection pool.
+func (c *Client) WithContext(ctx context.Context) *Client {
+	copy := *c
+	copy.ctx = ctx
+	return &copy
+}
+
+type statusError struct {
+	code int
+	path string
+	body string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("redfish %s returned %d: %s", e.path, e.code, e.body)
+}
+
+func (c *Client) requestContext() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
 func (c *Client) get(path string, out interface{}) error {
-	req, err := http.NewRequest(http.MethodGet, c.baseURL+path, nil)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return err
 	}
@@ -56,7 +98,7 @@ func (c *Client) get(path string, out interface{}) error {
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("redfish %s returned %d: %s", path, resp.StatusCode, string(body))
+		return &statusError{code: resp.StatusCode, path: path, body: string(body)}
 	}
 
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -71,7 +113,7 @@ func (c *Client) postWithLength(path string, body io.Reader, contentType string,
 }
 
 func (c *Client) postWithLengthAndTimeout(path string, body io.Reader, contentType string, contentLength int64, timeout time.Duration) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodPost, c.baseURL+path, body)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +131,7 @@ func (c *Client) postWithLengthAndTimeout(path string, body io.Reader, contentTy
 }
 
 func (c *Client) patch(path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodPatch, c.baseURL+path, body)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPatch, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +142,7 @@ func (c *Client) patch(path string, body io.Reader) (*http.Response, error) {
 }
 
 func (c *Client) delete(path string) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodDelete, c.baseURL+path, nil)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodDelete, c.baseURL+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -113,22 +155,4 @@ func (c *Client) delete(path string) (*http.Response, error) {
 func (c *Client) Ping() error {
 	var result map[string]interface{}
 	return c.get("/Systems/System.Embedded.1", &result)
-}
-
-// newSSERequest creates a request for the SSE stream (no timeout — long-lived).
-func (c *Client) newSSERequest(path string) (*http.Request, *http.Client, error) {
-	req, err := http.NewRequest(http.MethodGet, c.baseURL+path, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	req.SetBasicAuth(c.username, c.password)
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Cache-Control", "no-cache")
-
-	transport := c.httpClient.Transport.(*http.Transport).Clone()
-	sseClient := &http.Client{
-		Transport: transport,
-		Timeout:   0, // no timeout for SSE streams
-	}
-	return req, sseClient, nil
 }

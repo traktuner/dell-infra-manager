@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # needed to upload release assets
+  contents: read
 
 jobs:
   build:
@@ -26,11 +26,11 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # ── Frontend → static SPA ────────────────────────────────────────────
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
 
@@ -42,7 +42,7 @@ jobs:
 
       # ── Backend → static binary with embedded SPA ─────────────────────────
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.27"
           cache-dependency-path: backend/go.sum
@@ -56,7 +56,7 @@ jobs:
       - name: Stage frontend build inside backend
         run: |
           mkdir -p backend/frontend/dist
-          cp -r frontend/build/* backend/frontend/dist/
+          cp -R frontend/build/* backend/frontend/dist/
 
       - name: Test backend
         working-directory: backend
@@ -74,20 +74,22 @@ jobs:
             -o ../dell-infra-manager-linux-${{ matrix.goarch }} .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dell-infra-manager-linux-${{ matrix.goarch }}
           path: dell-infra-manager-linux-${{ matrix.goarch }}
           if-no-files-found: error
 
   release:
+    permissions:
+      contents: write
     name: Attach binaries to release
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           merge-multiple: true
@@ -98,7 +100,7 @@ jobs:
           sha256sum dell-infra-manager-linux-* > SHA256SUMS
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: |
             artifacts/dell-infra-manager-linux-amd64

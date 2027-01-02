@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"time"
 
@@ -16,11 +18,12 @@ import (
 )
 
 type ConsoleHandler struct {
-	db *sqlx.DB
+	db      *sqlx.DB
+	sshPort string
 }
 
 func NewConsoleHandler(db *sqlx.DB) *ConsoleHandler {
-	return &ConsoleHandler{db: db}
+	return &ConsoleHandler{db: db, sshPort: "22"}
 }
 
 // Connect upgrades the HTTP request to a WebSocket and proxies a Serial-over-LAN
@@ -32,11 +35,13 @@ func NewConsoleHandler(db *sqlx.DB) *ConsoleHandler {
 // render a full interactive terminal without any client-side SSH library.
 //
 // Wire format (binary WebSocket frames):
-//   browser → backend : raw bytes to write to the SSH stdin
-//   backend → browser : raw bytes read from the SSH stdout/stderr
+//
+//	browser → backend : raw bytes to write to the SSH stdin
+//	backend → browser : raw bytes read from the SSH stdout/stderr
 //
 // Resize events are sent as a JSON text frame:
-//   {"type":"resize","cols":220,"rows":50}
+//
+//	{"type":"resize","cols":220,"rows":50}
 func (h *ConsoleHandler) Connect(c *gin.Context) {
 	id := c.Param("id")
 
@@ -53,26 +58,25 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 
 	// Upgrade to WebSocket first — this lets us stream errors back to the
 	// browser as text if the SSH connection itself fails.
-	wsConn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // same origin handled by SvelteKit proxy in dev
-	})
+	wsConn, err := websocket.Accept(c.Writer, c.Request, nil)
 	if err != nil {
 		log.Printf("console[%s] ws upgrade failed: %v", s.Name, err)
 		return
 	}
 	defer wsConn.Close(websocket.StatusNormalClosure, "session ended")
 
-	ctx := wsConn.CloseRead(context.Background())
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
 
 	// Connect to iDRAC SSH.
 	sshCfg := &gossh.ClientConfig{
 		User:            s.Username,
 		Auth:            []gossh.AuthMethod{gossh.Password(password)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(), //nolint:gosec — self-signed iDRAC certs
+		HostKeyCallback: h.hostKeyCallback(ctx, id),
 		Timeout:         15 * time.Second,
 	}
 	// iDRAC SSH is always on port 22 regardless of the configured HTTPS port.
-	sshClient, err := gossh.Dial("tcp", s.Hostname+":22", sshCfg)
+	sshClient, err := dialConsole(ctx, net.JoinHostPort(s.Hostname, h.sshPort), sshCfg)
 	if err != nil {
 		_ = wsConn.Write(ctx, websocket.MessageText,
 			[]byte("\r\n\x1b[31mSSH connection failed: "+err.Error()+"\x1b[0m\r\n"))
@@ -142,6 +146,10 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 
 	go pipeToWS(stdout)
 	go pipeToWS(stderr)
+	go func() {
+		_ = session.Wait()
+		cancel()
+	}()
 
 	// WebSocket → SSH stdin + resize handling.
 	for {
@@ -168,4 +176,44 @@ func (h *ConsoleHandler) Connect(c *gin.Context) {
 	}
 done:
 	log.Printf("console[%s] session closed", s.Name)
+}
+
+// hostKeyCallback trusts the first key received for this server. Later
+// connections must present the same key before SSH sends the password.
+func (h *ConsoleHandler) hostKeyCallback(ctx context.Context, serverID string) gossh.HostKeyCallback {
+	return func(host string, _ net.Addr, key gossh.PublicKey) error {
+		fingerprint := gossh.FingerprintSHA256(key)
+		if _, err := h.db.ExecContext(ctx, `INSERT INTO console_host_keys (server_id, host, fingerprint)
+			VALUES (?, ?, ?) ON CONFLICT(server_id, host) DO NOTHING`, serverID, host, fingerprint); err != nil {
+			return err
+		}
+		var expected string
+		if err := h.db.GetContext(ctx, &expected, `SELECT fingerprint FROM console_host_keys WHERE server_id=? AND host=?`,
+			serverID, host); err != nil {
+			return err
+		}
+		if expected != fingerprint {
+			return fmt.Errorf("SSH host key changed for %s", host)
+		}
+		return nil
+	}
+}
+
+func dialConsole(ctx context.Context, address string, cfg *gossh.ClientConfig) (*gossh.Client, error) {
+	dialer := net.Dialer{Timeout: cfg.Timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	_ = conn.SetDeadline(time.Now().Add(cfg.Timeout))
+	sshConn, channels, requests, err := gossh.NewClientConn(conn, address, cfg)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return gossh.NewClient(sshConn, channels, requests), nil
 }

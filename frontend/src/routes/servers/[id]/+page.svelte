@@ -70,7 +70,6 @@
 	let biosError = $state('');
 	let biosSearch = $state('');
 	let biosEditing = $state<BiosRegistryEntry | null>(null);
-	let biosLoaded = $state(false);
 
 	let idracJobs = $state<IDRACJob[]>([]);
 	let idracJobsLoading = $state(false);
@@ -180,9 +179,8 @@
 			// Object.keys(null) throws TypeError, so always coerce to {}/[].
 			biosAttributes = biosResp?.Attributes ?? {};
 			biosPending = pending ?? [];
-			biosLoaded = true;
 			// Fire-and-forget — UI updates reactively when registry arrives.
-			ensureBiosRegistry().catch(() => {});
+			ensureBiosRegistry(true).catch(() => {});
 		} catch (e) {
 			biosError = (e as Error).message;
 		} finally {
@@ -193,8 +191,8 @@
 	// Registry wird einmal geladen; mehrfache Aufrufe teilen sich den Promise.
 	let biosRegistryLoaded = $state(false);
 	let biosRegistryPromise: Promise<void> | null = null;
-	function ensureBiosRegistry(): Promise<void> {
-		if (biosRegistryLoaded) return Promise.resolve();
+	function ensureBiosRegistry(refresh = false): Promise<void> {
+		if (!refresh && biosRegistryLoaded) return Promise.resolve();
 		if (biosRegistryPromise) return biosRegistryPromise;
 		biosRegistryPromise = (async () => {
 			const registry = await api.bios.registry(id);
@@ -208,7 +206,7 @@
 			}
 			biosRegistry = map;
 			biosRegistryLoaded = true;
-		})();
+		})().finally(() => { biosRegistryPromise = null; });
 		return biosRegistryPromise;
 	}
 
@@ -236,7 +234,7 @@
 		if (key === 'storage' && !storageLoaded) loadStorage();
 		if (key === 'eventlog' && !logLoaded) loadEventLog();
 		if (key === 'firmware' && !fwLoaded) loadFirmware();
-		if (key === 'bios' && !biosLoaded) loadBios();
+		if (key === 'bios') loadBios();
 		if (key === 'jobs' && !idracJobsLoaded) loadIdracJobs();
 	}
 
@@ -283,12 +281,13 @@
 	onMount(() => {
 		load();
 		const unsub = wsManager.on('thermal_update', (e: WSEvent) => {
-			if (e.server_id === id) load();
+			if (e.server_id === id) api.cache.summary(id).then((value) => { cache = value; }).catch(() => {});
 		});
 		const unsub2 = wsManager.on('job_update', (e: WSEvent) => {
 			if (e.server_id === id) {
 				api.jobs.forServer(id).then((j) => (localJobs = j ?? []));
 				if (tab === 'jobs') loadIdracJobs();
+				if (tab === 'bios' && e.data.finished) loadBios();
 			}
 		});
 		return () => { unsub(); unsub2(); };
@@ -516,10 +515,12 @@
 												<tr class={drive.FailurePredicted ? 'bg-red-500/5' : ''}>
 													<td class="py-2 pr-4 text-zinc-300">{drive.Name}</td>
 													<td class="py-2 pr-4 text-zinc-500">{drive.MediaType}</td>
-													<td class="py-2 pr-4 text-zinc-400">{formatBytes(drive.CapacityBytes)}</td>
+													<td class="py-2 pr-4 text-zinc-400">{drive.Status.Health === 'Unreadable' ? '—' : formatBytes(drive.CapacityBytes)}</td>
 													<td class="py-2 pr-4 text-zinc-500">{drive.Protocol}</td>
 													<td class="py-2 pr-4">
-														{#if drive.FailurePredicted}
+														{#if drive.Status.Health === 'Unreadable'}
+															<span class="text-zinc-700 text-xs">—</span>
+														{:else if drive.FailurePredicted}
 															<span class="text-red-400 text-xs font-medium">PREDICTED</span>
 														{:else}
 															<span class="text-zinc-700 text-xs">No</span>

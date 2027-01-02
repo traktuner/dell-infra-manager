@@ -9,6 +9,7 @@
 	let jobs = $state<Job[]>([]);
 	let servers = $state<Map<string, Server>>(new Map());
 	let loading = $state(true);
+	let error = $state('');
 
 	// Track per-job progress from WebSocket
 	let progress = $state<Map<string, { percent: number; message: string }>>(new Map());
@@ -24,7 +25,10 @@
 	onMount(() => {
 		load();
 		const unsub = wsManager.on('job_update', (e: WSEvent) => {
-			const d = e.data as { job_id?: string; percent?: number; message?: string };
+			const d = e.data as { job_id?: string; percent?: number; message?: string; finished?: boolean };
+			if (d.finished) {
+				api.jobs.all().then((rows) => { jobs = rows; }).catch((e: Error) => { error = e.message; });
+			}
 			if (d.job_id) {
 				const next = new Map(progress);
 				next.set(d.job_id, { percent: d.percent ?? 0, message: d.message ?? '' });
@@ -36,8 +40,13 @@
 
 	async function deleteJob(serverId: string, jobId: string) {
 		if (!confirm('Delete this job? If it has an iDRAC job reference, the appliance also asks iDRAC to remove it. This does not reboot the server.')) return;
-		await api.jobs.delete(serverId, jobId);
-		await load();
+		error = '';
+		try {
+			await api.jobs.delete(serverId, jobId);
+			await load();
+		} catch (e) {
+			error = (e as Error).message;
+		}
 	}
 
 	function formatDate(d: string | null) {
@@ -58,6 +67,7 @@
 		</button>
 	</div>
 
+	{#if error}<p role="alert" class="text-sm text-red-400">{error}</p>{/if}
 	<div class="hidden overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900 md:block">
 		<table class="w-full text-sm">
 			<thead>

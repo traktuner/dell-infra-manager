@@ -19,8 +19,8 @@ type WSEvent struct {
 }
 
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[*wsClient]struct{}
+	mu        sync.RWMutex
+	clients   map[*wsClient]struct{}
 	Broadcast chan WSEvent
 }
 
@@ -68,9 +68,7 @@ func (h *Hub) unregister(c *wsClient) {
 }
 
 func (h *Hub) HandleWS(c *gin.Context) {
-	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // allow all origins in homelab
-	})
+	conn, err := websocket.Accept(c.Writer, c.Request, nil)
 	if err != nil {
 		log.Printf("ws accept: %v", err)
 		return
@@ -80,8 +78,11 @@ func (h *Hub) HandleWS(c *gin.Context) {
 	h.register(client)
 	defer h.unregister(client)
 
-	ctx := c.Request.Context()
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
 	go func() {
+		defer cancel()
 		// read loop — just drain incoming messages (we don't process client→server commands yet)
 		for {
 			_, _, err := conn.Read(ctx)
@@ -99,7 +100,6 @@ func (h *Hub) HandleWS(c *gin.Context) {
 				return
 			}
 		case <-ctx.Done():
-			conn.Close(websocket.StatusNormalClosure, "")
 			return
 		}
 	}

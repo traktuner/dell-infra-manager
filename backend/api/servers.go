@@ -188,12 +188,12 @@ func (h *ServerHandler) TestCredentials(c *gin.Context) {
 
 func (h *ServerHandler) GetSummary(c *gin.Context) {
 	id := c.Param("id")
-	var cache models.ServerCache
-	if err := h.db.Get(&cache, `SELECT * FROM server_cache WHERE server_id = ?`, id); err != nil {
+	var cache models.ServerSummary
+	if err := h.db.Get(&cache, `SELECT server_id, system_json, thermal_json, power_json, last_seen, status FROM server_cache WHERE server_id = ?`, id); err != nil {
 		// No cache row yet — return a default so the frontend always gets a value.
 		// A 404 here would silently break the dashboard WebSocket update path
 		// (caches.get(server_id) returns undefined → WS status events are dropped).
-		cache = models.ServerCache{ServerID: id, Status: "unknown"}
+		cache = models.ServerSummary{ServerID: id, Status: "unknown"}
 	}
 	c.JSON(http.StatusOK, cache)
 }
