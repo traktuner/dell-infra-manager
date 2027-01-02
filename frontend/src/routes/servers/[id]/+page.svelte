@@ -223,6 +223,21 @@
 		}
 	}
 
+	async function deleteLiveJob(job: IDRACJob) {
+		if (idracJobsLoading || server?.id !== id) return;
+		idracJobsLoading = true;
+		try {
+			await api.jobs.deleteLive(id, job, () => confirm(
+				`Delete iDRAC job ${job.Id} on ${server?.name}?\n${job.Name} (${job.JobState})\n\n` +
+				'This can cancel a pending operation, including one created outside this app. Verify that it is safe to remove this job in iDRAC first.'
+			));
+		} catch (error) {
+			alert((error as Error).message);
+		} finally {
+			await loadIdracJobs();
+		}
+	}
+
 	async function clearLog() {
 		if (!confirm('Clear the entire Lifecycle Controller log?')) return;
 		await api.eventlog.clear(id);
@@ -567,7 +582,7 @@
 					<div class="text-zinc-500 text-sm">Loading firmware inventory...</div>
 				{:else}
 					<div class="rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-5">
-						<FirmwareTable serverId={id} components={fwComponents} updates={fwUpdates} checked={fwCompared} onupdate={loadFirmware} />
+						<FirmwareTable serverId={id} serverName={server.name} components={fwComponents} updates={fwUpdates} checked={fwCompared} onupdate={loadFirmware} />
 					</div>
 				{/if}
 			</div>
@@ -757,6 +772,7 @@
 							<table class="min-w-[900px] w-full text-sm">
 								<thead>
 									<tr class="border-b border-zinc-800 text-left text-zinc-500 text-xs uppercase tracking-wide">
+										<th class="px-5 py-3">Action</th>
 										<th class="px-5 py-3">ID</th>
 										<th class="px-5 py-3">Name</th>
 										<th class="px-5 py-3">State</th>
@@ -768,6 +784,14 @@
 								<tbody class="divide-y divide-zinc-800">
 									{#each idracJobs as j}
 										<tr class="hover:bg-zinc-800/30">
+											<td class="px-3 py-1">
+												<button
+													onclick={() => deleteLiveJob(j)}
+													disabled={idracJobsLoading}
+													aria-label={`Delete iDRAC job ${j.Id}`}
+													class="min-h-11 rounded-lg bg-red-500/10 px-3 text-xs text-red-400 disabled:opacity-50"
+												>Delete</button>
+											</td>
 											<td class="px-5 py-3 font-mono text-xs text-zinc-500">{j.Id}</td>
 											<td class="px-5 py-3 text-zinc-300 text-xs">{j.Name}</td>
 											<td class="px-5 py-3"><StatusBadge status={j.JobState} size="sm" /></td>
@@ -784,7 +808,7 @@
 										</tr>
 									{/each}
 									{#if idracJobs.length === 0}
-										<tr><td colspan="6" class="py-8 text-center text-zinc-600">No iDRAC jobs</td></tr>
+										<tr><td colspan="7" class="py-8 text-center text-zinc-600">No iDRAC jobs</td></tr>
 									{/if}
 								</tbody>
 							</table>

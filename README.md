@@ -95,7 +95,10 @@ pages cannot confirm that a job disappeared.
 A lost response, gateway error or restart during upload can leave the outcome
 unknown. The manager pauses uploads for that server and sends one alert if
 job alerts are enabled. It only tracks a job returned directly by the upload.
-It never infers ownership from the queue or automatically retries the upload.
+The returned job or task must be on this controller, absent from the
+pre-upload snapshot and match the ID returned by polling. Only a matching
+`Completed` result counts as success. The manager never infers ownership
+from a job that appears later.
 
 Inspect the iDRAC queue and confirm that it is safe to resume uploads.
 In **Jobs**, choose **Dismiss locally** and confirm. This marks the local
@@ -103,6 +106,19 @@ record as failed. Each queued upload must still pass the checks above. Dismissal
 contact iDRAC, clear its queue or cancel any remote update. The API requires
 `POST /api/v1/servers/{id}/jobs/{jid}/dismiss` with
 `{"confirm_local_only":true}`. A job already linked to iDRAC cannot be dismissed.
+
+An empty queue alone cannot rule out a delayed upload. Before sending the
+same package again, check the iDRAC Job Queue, Lifecycle Log and installed
+version. Start the update for that server individually and confirm the
+retry only if the package is neither staged nor installed. A bulk request
+will skip that package on that server. Deleting the local record does not
+remove this requirement. Each confirmation covers a single upload attempt.
+
+For a stuck job, open the server's **Jobs** tab and verify the owner and
+purpose of the job. **Delete** in the live queue requests removal of that
+one job on iDRAC and may cancel a pending operation. The manager rechecks
+its state before deletion and refreshes the list. If iDRAC refuses, check
+the job directly in iDRAC before trying again.
 
 ## Build from source
 

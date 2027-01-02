@@ -9,7 +9,7 @@
 		if (!job.outcome_unknown || busy) return;
 		if (!confirm(
 			'Have you checked the iDRAC queue and confirmed it is safe to resume uploads?\n\n' +
-			'This marks the local job as failed and allows queued uploads to start. ' +
+			'This marks the local job as failed and allows other packages to proceed. Sending this package again requires separate confirmation. ' +
 			'It does not contact iDRAC, change its queue or cancel an update.\n\nDismiss locally?'
 		)) return;
 		busy = true;

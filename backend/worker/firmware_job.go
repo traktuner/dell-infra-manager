@@ -139,6 +139,10 @@ const uncertainFirmwareUpload = "Firmware upload outcome unknown. Further upload
 // A tracked job may still be missing from the iDRAC queue. Check local
 // uploads under the same server lock as the preflight and POST.
 func (p *Pool) checkPendingUploads(ctx context.Context, job models.Job, payload models.FirmwareUpdatePayload, filename string) error {
+	// Recheck under the server lock: this row may predate the dismissal.
+	if err := database.CheckFirmwareRetry(ctx, p.db, job.ServerID, payload.CatalogPath, payload.ConfirmRetryOf); err != nil {
+		return err
+	}
 	var pending []models.Job
 	if err := p.db.SelectContext(ctx, &pending, `SELECT * FROM jobs WHERE server_id=? AND id<>?
 		AND type='firmware_update' AND status='running'`, job.ServerID, job.ID); err != nil {
@@ -183,15 +187,13 @@ func (p *Pool) stageFirmware(ctx context.Context, client *redfish.Client, job mo
 			p.failJob(job, fmt.Sprintf("Firmware was not uploaded. Check pending iDRAC job %s (%s) before retrying.", remote.ID, remote.Name))
 			return
 		}
-		previous[remote.ID] = true
+		previous[strings.ToLower(remote.ID)] = true
 	}
 
 	// Persist the pre-upload snapshot before any bytes are sent. The journal
 	// survives a lost response and a restart without retrying the upload.
 	snapshot, _ := json.Marshal(previous)
-	started := time.Now().Unix()
-	if _, err := p.db.ExecContext(ctx, `INSERT INTO firmware_uploads (job_id, previous_job_ids, upload_started) VALUES (?, ?, ?)`,
-		job.ID, string(snapshot), started); err != nil {
+	if err := p.journalUpload(ctx, job, string(snapshot), payload.ConfirmRetryOf); err != nil {
 		if ctx.Err() == nil {
 			p.failJob(job, "save firmware upload snapshot: "+err.Error())
 		}
@@ -205,8 +207,8 @@ func (p *Pool) stageFirmware(ctx context.Context, client *redfish.Client, job mo
 	if err == nil {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if !p.trackFirmwareJob(saveCtx, job, location) {
-			p.markUploadUncertain(ctx, job)
+		if previous[strings.ToLower(path.Base(location))] || !p.trackFirmwareJob(saveCtx, job, location) {
+			p.markUploadUncertain(saveCtx, job)
 		}
 		return
 	}
@@ -220,6 +222,30 @@ func (p *Pool) stageFirmware(ctx context.Context, client *redfish.Client, job mo
 		return
 	}
 	p.failJob(job, "upload firmware: "+err.Error())
+}
+
+// A confirmation covers one POST. Consume it with the journal so even
+// another queued copy of the same request cannot reuse it.
+func (p *Pool) journalUpload(ctx context.Context, job models.Job, snapshot, confirmed string) error {
+	tx, err := p.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO firmware_uploads (job_id, previous_job_ids) VALUES (?, ?)`,
+		job.ID, snapshot); err != nil {
+		return err
+	}
+	if confirmed != "" {
+		res, err := tx.ExecContext(ctx, `UPDATE firmware_retries SET job_id=? WHERE server_id=? AND job_id=?`, job.ID, job.ServerID, confirmed)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errors.New("retry confirmation expired")
+		}
+	}
+	return tx.Commit()
 }
 
 // Retry a failed journal notification without inferring a remote job ID.

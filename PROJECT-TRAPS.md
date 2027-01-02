@@ -50,6 +50,15 @@
   A restart can discard a queued reset and suppress the next incident. A lost QUIT reply after
   DATA acceptance can duplicate mail. See `backend/worker/pool.go` and `backend/notifier/notifier.go`.
 
+- **Keep local dismissal separate from permission to repeat a firmware upload.**
+  Even a complete, empty queue can precede delayed staging. Keep the retry
+  requirement independent of local history and check it again before POST
+  in `backend/worker/firmware_job.go`. A returned ID from the old snapshot
+  cannot establish ownership.
+- **Process failed alert resets in notification order.** A stored recovery
+  can belong to a later incident while older mail is still queued. Replay
+  only resets already reached by `backend/notifier/notifier.go` at runtime.
+
 ## Working style here
 
 - The user is a system engineer and relies on the harness to self-verify. Before "done": build/run

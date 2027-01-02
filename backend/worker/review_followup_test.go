@@ -450,8 +450,24 @@ func TestRestartedUploadAlertsOnceAndNeverAdoptsLateJob(t *testing.T) {
 	if len(alerts.events) != 1 {
 		t.Errorf("uncertainty alerts %v", alerts.events)
 	}
-	workerExec(t, pool, "UPDATE firmware_uploads SET upload_started=unixepoch()-3600")
+	// Trigger a real queue read during polling: another tracked job went
+	// missing. A late matching BIOS entry is now visible in that snapshot.
+	workerExec(t, pool, `INSERT INTO jobs(id,server_id,type,status,idrac_job_id)
+		VALUES ('other','test','bios_config','running','JID_missing')`)
+	var delivered atomic.Int32
+	client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/Jobs") {
+			delivered.Add(1)
+			fmt.Fprint(w, `{"Members":[{"Id":"JID_late","JobType":"FirmwareUpdate","Name":"Firmware Update: BIOS","JobState":"Completed"},{"Id":"JID_missing","JobState":"New"}],"Members@odata.count":2}`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	pool.checkJobs(t.Context(), client, "test", map[string]int{"other": 2})
 	pool.recoverPendingFirmwareUpload(t.Context(), "test")
+	if delivered.Load() != 1 {
+		t.Fatal("late firmware job was not delivered")
+	}
 	var unchanged int
 	if err := pool.db.Get(&unchanged, "SELECT count(*) FROM jobs WHERE idrac_job_id IS NULL AND result=? AND status='running'", uncertainFirmwareUpload); err != nil || unchanged != 1 || len(alerts.events) != 1 {
 		t.Fatalf("late match or repeated alert: unchanged=%d alerts=%v err=%v", unchanged, alerts.events, err)
@@ -612,23 +628,55 @@ func TestGatewayErrorThenDismissalDoesNotRepeatScheduledUpload(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"Members":[],"Members@odata.count":0}`)
 	})
-	stage := func(id string) {
+	stage := func(id, confirmation string) {
 		workerExec(t, pool, `INSERT INTO jobs(id,server_id,type,status,payload) VALUES (?,'test','firmware_update','running','{"component":"BIOS","catalog_path":"BIOS.exe"}')`, id)
-		pool.stageFirmware(t.Context(), client, models.Job{ID: id, ServerID: "test"}, models.FirmwareUpdatePayload{Component: "BIOS", CatalogPath: "BIOS.exe"}, "BIOS.exe", strings.NewReader("pkg"), 3)
+		pool.stageFirmware(t.Context(), client, models.Job{ID: id, ServerID: "test"}, models.FirmwareUpdatePayload{Component: "BIOS", CatalogPath: "BIOS.exe", ConfirmRetryOf: confirmation}, "BIOS.exe", strings.NewReader("pkg"), 3)
 	}
-	stage("first")
-	router := gin.New()
-	router.POST("/servers/:id/jobs/:jid/dismiss", api.NewJobsHandler(pool.db, pool.hub).DismissFirmwareUpload)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest("POST", "/servers/test/jobs/first/dismiss", strings.NewReader(`{"confirm_local_only":true}`)))
-	if rec.Code != 204 {
-		t.Fatalf("dismissal failed: %d %s", rec.Code, rec.Body)
+	dismiss := func(id string) {
+		t.Helper()
+		router := gin.New()
+		router.POST("/servers/:id/jobs/:jid/dismiss", api.NewJobsHandler(pool.db, pool.hub).DismissFirmwareUpload)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest("POST", "/servers/test/jobs/"+id+"/dismiss", strings.NewReader(`{"confirm_local_only":true}`)))
+		if rec.Code != 204 {
+			t.Fatalf("dismissal failed: %d %s", rec.Code, rec.Body)
+		}
+	}
+	stage("first", "")
+	dismiss("first")
+	workerExec(t, pool, "DELETE FROM jobs WHERE id='first'")
+	if err := pool.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := database.Open(pool.cfg.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pool.db = db
+	stage("invisible", "")
+	if uploads.Load() != 1 {
+		t.Fatalf("duplicate upload while queue is still empty: %d", uploads.Load())
 	}
 	visible.Store(true)
-	stage("retry")
+	stage("retry", "first")
 	var result string
 	if err := pool.db.Get(&result, `SELECT result FROM jobs WHERE id='retry' AND status='failed'`); err != nil || !strings.Contains(result, "late") || uploads.Load() != 1 {
 		t.Fatalf("uploads=%d result=%q err=%v", uploads.Load(), result, err)
+	}
+	visible.Store(false)
+	stage("confirmed", "first")
+	if uploads.Load() != 2 {
+		t.Fatal("explicit confirmation did not permit a fresh upload")
+	}
+	var latest string
+	if err := pool.db.Get(&latest, "SELECT job_id FROM firmware_retries"); err != nil || latest != "confirmed" {
+		t.Fatalf("confirmation not consumed before POST: %q, %v", latest, err)
+	}
+	dismiss("confirmed")
+	stage("stale", "first")
+	if uploads.Load() != 2 {
+		t.Fatal("stale confirmation allowed a third upload")
 	}
 }
 
@@ -644,5 +692,73 @@ func TestRecoveryAndAlertResetCommitTogether(t *testing.T) {
 	status, err := pool.previousStatus("test")
 	if err != nil || status != "offline" || pool.db.Get(&count, "SELECT count(*) FROM notification_resets") != nil || count != 0 {
 		t.Fatalf("partial recovery: status=%q pending=%d err=%v", status, count, err)
+	}
+}
+
+func TestTransientResetFailureDoesNotSuppressNextIncident(t *testing.T) {
+	pool, sent := smtpPool(t, false)
+	client, health := alertRedfish(t)
+	var state systemPollState
+	poll := func(value string) {
+		health.Store(value)
+		pool.pollSystem(t.Context(), client, "test", "fixture", &state)
+	}
+	poll("Critical")
+	if got := flushAlerts(t, pool, sent); got != "CRITICAL" {
+		t.Fatal(got)
+	}
+	workerExec(t, pool, `CREATE TRIGGER fail_reset BEFORE DELETE ON notification_resets
+		WHEN OLD.event='health_critical' BEGIN SELECT RAISE(ABORT,'temporary failure'); END`)
+	poll("OK")
+	if got := flushAlerts(t, pool, sent); got != "" {
+		t.Fatal(got)
+	}
+	workerExec(t, pool, "DROP TRIGGER fail_reset")
+	poll("Critical")
+	poll("Critical")
+	if got := flushAlerts(t, pool, sent); got != "CRITICAL" {
+		t.Fatalf("new incident after failed reset delivered %q", got)
+	}
+	var pending int
+	if err := pool.db.Get(&pending, "SELECT count(*) FROM notification_resets"); err != nil || pending != 0 {
+		t.Fatalf("pending resets=%d err=%v", pending, err)
+	}
+}
+
+func TestUploadRequiresFreshDirectJobAndMatchingCompletion(t *testing.T) {
+	for _, tc := range []struct{ name, location, returned, want string }{
+		{"stale", "/redfish/v1/TaskService/Tasks/JID_old", "JID_old", "unknown"},
+		{"stale case", "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/jid_old", "jid_old", "unknown"},
+		{"unrelated", "/redfish/v1/Systems/JID_new", "JID_new", "unknown"},
+		{"bare", "JID_new", "JID_new", "unknown"},
+		{"nested", "/redfish/v1/TaskService/Tasks/a/JID_new", "JID_new", "unknown"},
+		{"foreign", "https://other.invalid/redfish/v1/TaskService/Tasks/JID_new", "JID_new", "unknown"},
+		{"mismatch", "/redfish/v1/TaskService/Tasks/JID_new", "JID_old", "running"},
+		{"missing id", "/redfish/v1/TaskService/Tasks/JID_new", "", "running"},
+		{"job", "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_new", "JID_new", "done"},
+		{"task", "/redfish/v1/TaskService/Tasks/JID_new", "JID_new", "done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, _ := newTestPool(t)
+			workerExec(t, pool, "INSERT INTO jobs(id,server_id,type,status) VALUES ('upload','test','firmware_update','running')")
+			client := redfishFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost:
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Location", tc.location)
+					w.WriteHeader(202)
+				case strings.HasSuffix(r.URL.Path, "/Jobs"):
+					fmt.Fprint(w, `{"Members":[{"Id":"JID_old","JobState":"Completed"}],"Members@odata.count":1}`)
+				default:
+					fmt.Fprintf(w, `{"Id":%q,"JobState":"Completed"}`, tc.returned)
+				}
+			})
+			pool.stageFirmware(t.Context(), client, models.Job{ID: "upload", ServerID: "test"}, models.FirmwareUpdatePayload{CatalogPath: "bios.exe"}, "bios.exe", strings.NewReader("pkg"), 3)
+			pool.checkJobs(t.Context(), client, "test", nil)
+			var got string
+			if err := pool.db.Get(&got, `SELECT CASE WHEN status='running' AND idrac_job_id IS NULL AND result=? THEN 'unknown' ELSE status END FROM jobs WHERE id='upload'`, uncertainFirmwareUpload); err != nil || got != tc.want {
+				t.Fatalf("got %q want %q err=%v", got, tc.want, err)
+			}
+		})
 	}
 }

@@ -88,6 +88,7 @@ func NewRouter(db *sqlx.DB, hub *Hub, cfg *config.Config, n *notifier.Notifier, 
 		// Jobs
 		api.GET("/servers/:id/jobs", jobs.GetServerJobs)      // local jobs we queued
 		api.GET("/servers/:id/jobs/idrac", jobs.GetIDRACJobs) // live iDRAC job queue
+		api.DELETE("/servers/:id/jobs/idrac/:jid", jobs.DeleteIDRACJob)
 		api.POST("/servers/:id/jobs/:jid/dismiss", jobs.DismissFirmwareUpload)
 		api.DELETE("/servers/:id/jobs/:jid", jobs.DeleteJob)
 		api.DELETE("/servers/:id/jobs", jobs.ClearAllJobs)

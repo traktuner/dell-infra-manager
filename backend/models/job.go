@@ -29,9 +29,10 @@ type Job struct {
 }
 
 type FirmwareUpdatePayload struct {
-	Component   string `json:"component"`
-	CatalogPath string `json:"catalog_path"`
-	Version     string `json:"version"`
+	ConfirmRetryOf string `json:"confirm_retry_of,omitempty"`
+	Component      string `json:"component"`
+	CatalogPath    string `json:"catalog_path"`
+	Version        string `json:"version"`
 }
 
 type BiosConfigPayload struct {

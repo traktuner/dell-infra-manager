@@ -176,17 +176,17 @@ func TestRecoveryKeepsStagedJobsAndPollerFinishesTerminalJobs(t *testing.T) {
 		case "Jobs":
 			_, _ = io.WriteString(w, `{"Members":[],"Members@odata.count":0}`)
 		case "JID_errors":
-			_, _ = io.WriteString(w, `{"JobState":"CompletedWithErrors"}`)
+			_, _ = io.WriteString(w, `{"Id":"JID_errors","JobState":"CompletedWithErrors"}`)
 		case "JID_reboot":
-			_, _ = io.WriteString(w, `{"JobState":"RebootFailed"}`)
+			_, _ = io.WriteString(w, `{"Id":"JID_reboot","JobState":"RebootFailed"}`)
 		case "JID_completed":
-			_, _ = io.WriteString(w, `{"JobState":"Completed"}`)
+			_, _ = io.WriteString(w, `{"Id":"JID_completed","JobState":"Completed"}`)
 		case "JID_scheduled":
-			_, _ = io.WriteString(w, `{"JobState":"Scheduled"}`)
+			_, _ = io.WriteString(w, `{"Id":"JID_scheduled","JobState":"Scheduled"}`)
 		case "JID_temporary":
 			w.WriteHeader(503)
 		case "JID_interrupted":
-			_, _ = io.WriteString(w, `{"JobState":"Interrupted"}`)
+			_, _ = io.WriteString(w, `{"Id":"JID_interrupted","JobState":"Interrupted"}`)
 		default:
 			http.NotFound(w, r)
 		}

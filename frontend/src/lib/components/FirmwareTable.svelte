@@ -6,12 +6,13 @@
 
 	type Props = {
 		serverId: string;
+		serverName: string;
 		components: FirmwareComponent[];
 		updates: AvailableUpdate[];
 		checked?: boolean;
 		onupdate?: () => void;
 	};
-	let { serverId, components, updates, checked = false, onupdate }: Props = $props();
+	let { serverId, serverName, components, updates, checked = false, onupdate }: Props = $props();
 
 	const updateMap = $derived(new Map(updates.map((u) => [u.inventory_id, u])));
 	const outdatedCount = $derived(updates.filter((u) => u.outdated).length);
@@ -44,8 +45,12 @@
 		queuing = next;
 		pendingUpdate = null;
 		try {
-			await api.firmware.update(serverId, update);
-			onupdate?.();
+			const target = serverName;
+			const queued = await api.firmware.update(serverId, update, (warning) => confirm(
+				`${target} · ${update.component} ${update.available_version}\n${update.catalog_path}\n\n` +
+				warning + '\n\nAn empty queue alone is inconclusive. Have you verified that this package is neither staged nor installed and want to upload it again?'
+			));
+			if (queued) onupdate?.();
 		} catch (e) {
 			alert((e as Error).message);
 		} finally {

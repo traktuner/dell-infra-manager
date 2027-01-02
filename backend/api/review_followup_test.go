@@ -377,3 +377,76 @@ func TestPortBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteLiveJobRequiresExplicitConfirmationAndCurrentState(t *testing.T) {
+	var deletes atomic.Int32
+	var status atomic.Int32
+	status.Store(502)
+	idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_external" {
+			t.Errorf("wrong target %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Method {
+		case "GET":
+			fmt.Fprint(w, `{"Id":"JID_external","JobState":"New"}`)
+		case "DELETE":
+			deletes.Add(1)
+			w.WriteHeader(int(status.Load()))
+		default:
+			t.Error(r.Method)
+		}
+	}))
+	defer idrac.Close()
+	db, router := testRouter(t, false, idrac.URL)
+	mustExec(t, db, "INSERT INTO jobs(id,server_id,type,status) VALUES ('JID_external','test','firmware_update','queued')")
+	remove := func(id, body string, want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/v1/servers/test/jobs/idrac/"+id, strings.NewReader(body)))
+		if rec.Code != want {
+			t.Fatalf("%s: got %d want %d %s", id, rec.Code, want, rec.Body)
+		}
+	}
+	const confirmed = `{"confirm_delete":true,"state":"New"}`
+	remove("JID_external", `{"state":"New"}`, 400)
+	remove("JID_external", `{"confirm_delete":true,"state":"Scheduled"}`, 409)
+	remove("JID_CLEARALL", confirmed, 400)
+	remove("..", confirmed, 400)
+	if deletes.Load() != 0 {
+		t.Fatal("unconfirmed deletion")
+	}
+	remove("JID_external", confirmed, 502)
+	status.Store(204)
+	remove("JID_external", confirmed, 204)
+	var count int
+	if err := db.Get(&count, "SELECT COUNT(*) FROM jobs"); err != nil || count != 1 || deletes.Load() != 2 {
+		t.Fatalf("local jobs=%d remote deletes=%d err=%v", count, deletes.Load(), err)
+	}
+}
+
+func TestClearQueueCannotEraseUnknownUploadAndDismissalIsAtomic(t *testing.T) {
+	idrac := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || !strings.HasSuffix(r.URL.Path, ".DeleteJobQueue") {
+			t.Error("unexpected remote mutation")
+		}
+		w.WriteHeader(204)
+	}))
+	defer idrac.Close()
+	db, router := testRouter(t, false, idrac.URL)
+	mustExec(t, db, `INSERT INTO jobs(id,server_id,type,status,payload,result) VALUES
+		('unknown','test','firmware_update','running','{"catalog_path":"bios.exe"}','unknown')`)
+	mustExec(t, db, `INSERT INTO firmware_uploads(job_id,previous_job_ids) VALUES ('unknown','{}')`)
+	const jobs = "/api/v1/servers/test/jobs"
+	if rec := request(t, router, "DELETE", jobs, nil); rec.Code != 200 {
+		t.Fatal(rec.Body)
+	}
+	mustExec(t, db, `CREATE TRIGGER reject_retry BEFORE INSERT ON firmware_retries BEGIN SELECT RAISE(ABORT,'fixture'); END`)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("POST", jobs+"/unknown/dismiss", strings.NewReader(`{"confirm_local_only":true}`)))
+	var held int
+	if err := db.Get(&held, `SELECT count(*) FROM jobs WHERE `+uncertainUploadSQL); err != nil || held != 1 || rec.Code != 500 {
+		t.Fatalf("hold lost: held=%d dismissal=%d err=%v", held, rec.Code, err)
+	}
+}

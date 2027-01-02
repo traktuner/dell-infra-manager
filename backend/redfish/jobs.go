@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -56,10 +57,7 @@ func (c *Client) readJobQueue(requireSnapshot bool) ([]IDRACJob, error) {
 	}
 	ctx, cancel := context.WithTimeout(c.requestContext(), requestTimeout)
 	defer cancel()
-	client := c.WithContext(ctx)
-	httpClient := *c.httpClient
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	client.httpClient = &httpClient
+	client := c.WithContext(ctx).withoutJobRedirects()
 
 	jobs := []IDRACJob{}
 	ids := make(map[string]bool)
@@ -117,37 +115,76 @@ var (
 
 const jobPath = "/Managers/iDRAC.Embedded.1/Jobs/"
 
-func jobPathFromLocation(location string) (string, error) {
+var singleJobID = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*$`)
+
+func ValidJobID(id string) bool {
+	return singleJobID.MatchString(id) && !strings.HasPrefix(strings.ToUpper(id), "JID_CLEARALL")
+}
+
+// A new Location must identify one job or task on this controller. Return
+// the canonical path so polling and the pre-upload snapshot use the same ID.
+func (c *Client) jobLocation(location string) (string, error) {
 	u, err := url.Parse(location)
+	if err != nil || u.User != nil || u.RawPath != "" || strings.ContainsAny(location, "?#%") {
+		return "", errors.New("invalid iDRAC job location")
+	}
+	if u.IsAbs() || u.Host != "" {
+		base, err := url.Parse(c.baseURL)
+		if err != nil || u.Scheme != base.Scheme || !strings.EqualFold(strings.TrimSuffix(u.Host, ":443"), strings.TrimSuffix(base.Host, ":443")) {
+			return "", errors.New("different iDRAC job origin")
+		}
+	}
+	for _, prefix := range []string{"/redfish/v1" + jobPath, "/redfish/v1/TaskService/Tasks/"} {
+		if id, ok := strings.CutPrefix(u.Path, prefix); ok && ValidJobID(id) {
+			return u.Path, nil
+		}
+	}
+	return "", errors.New("unexpected iDRAC job path")
+}
+
+func (c *Client) jobPathFromLocation(location string) (string, error) {
+	// Legacy local rows and single-job deletion use a bare ID.
+	if ValidJobID(location) {
+		return jobPath + location, nil
+	}
+	resource, err := c.jobLocation(location)
 	if err != nil {
-		return "", fmt.Errorf("invalid iDRAC job location: %w", err)
+		return "", err
 	}
-	id := path.Base(u.Path)
-	if id == "." || id == "/" || id == ".." {
-		return "", errors.New("missing iDRAC job ID")
-	}
-	return jobPath + url.PathEscape(id), nil
+	return jobPath + path.Base(resource), nil
+}
+
+// Job reads and deletes must stay on the selected resource.
+func (c *Client) withoutJobRedirects() *Client {
+	client := *c
+	httpClient := *c.httpClient
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.httpClient = &httpClient
+	return &client
 }
 
 func (c *Client) GetJob(location string) (*IDRACJob, error) {
-	path, err := jobPathFromLocation(location)
+	path, err := c.jobPathFromLocation(location)
 	if err != nil {
 		return nil, err
 	}
 	var j IDRACJob
-	if err := c.get(path, &j); err != nil {
+	if err := c.withoutJobRedirects().get(path, &j); err != nil {
 		var status *statusError
 		if errors.As(err, &status) && status.code == http.StatusNotFound {
 			return nil, ErrJobGone
 		}
 		return nil, err
 	}
+	if !ValidJobID(j.ID) || path != jobPath+j.ID {
+		return nil, errors.New("iDRAC returned a different or missing job ID")
+	}
 	return &j, nil
 }
 
 // ConfirmJobAbsent requires more than a 404 from an individual job URL.
 func (c *Client) ConfirmJobAbsent(location string) error {
-	path, err := jobPathFromLocation(location)
+	path, err := c.jobPathFromLocation(location)
 	if err != nil {
 		return err
 	}
@@ -164,11 +201,11 @@ func (c *Client) ConfirmJobAbsent(location string) error {
 }
 
 func (c *Client) DeleteJob(location string, terminal bool) error {
-	path, err := jobPathFromLocation(location)
+	path, err := c.jobPathFromLocation(location)
 	if err != nil {
 		return err
 	}
-	resp, err := c.delete(path)
+	resp, err := c.withoutJobRedirects().delete(path)
 	if err != nil {
 		var network *net.OpError
 		var timeout net.Error

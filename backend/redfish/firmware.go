@@ -203,10 +203,9 @@ func (c *Client) UploadFirmware(filename string, fileData io.Reader, fileSize in
 		return "", fmt.Errorf("%w: upload returned HTTP %d", ErrFirmwareUploadUnknown, resp.StatusCode)
 	}
 
-	location := resp.Header.Get("Location")
-	if _, err := jobPathFromLocation(location); err != nil || len(resp.Header.Values("Location")) != 1 {
+	location, err := c.jobLocation(resp.Header.Get("Location"))
+	if err != nil || len(resp.Header.Values("Location")) != 1 {
 		return "", fmt.Errorf("%w: missing or invalid firmware job location", ErrFirmwareUploadUnknown)
 	}
-	// Extract job ID from e.g. /redfish/v1/TaskService/Tasks/JID_xxx
 	return location, nil
 }

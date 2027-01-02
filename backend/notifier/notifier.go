@@ -50,6 +50,10 @@ func New(db *sqlx.DB) *Notifier {
 }
 
 func (n *Notifier) Run(ctx context.Context) {
+	// Retry only resets already reached in FIFO order. Reading all stored
+	// resets here could apply a later recovery ahead of an earlier alert.
+	type key struct{ server, event string }
+	failed := make(map[key]notification)
 	for {
 		select {
 		case <-ctx.Done():
@@ -58,10 +62,18 @@ func (n *Notifier) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			k := key{msg.serverID, msg.event}
 			if msg.resetID != "" {
-				if err := n.clearDedup(ctx, msg); err != nil {
-					log.Printf("notifier: clear %s cooldown: %v", msg.event, err)
+				failed[k] = msg
+			}
+			if reset, ok := failed[k]; ok {
+				if err := n.clearDedup(ctx, reset); err != nil {
+					log.Printf("notifier: clear %s cooldown before next alert: %v", msg.event, err)
+					continue
 				}
+				delete(failed, k)
+			}
+			if msg.resetID != "" {
 				continue
 			}
 			n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body)

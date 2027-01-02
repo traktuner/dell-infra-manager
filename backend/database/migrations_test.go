@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 )
@@ -36,9 +37,33 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 		`INSERT INTO server_cache (server_id, status, bios_json) VALUES ('old','online','{"fixture":true}')`,
 		`UPDATE server_cache SET system_json='{"Status":{"Health":"Critical"}}' WHERE server_id='old'`,
 		`INSERT INTO notification_dedup VALUES ('old','server_offline',CURRENT_TIMESTAMP),('old','health_critical',CURRENT_TIMESTAMP)`,
+		`INSERT INTO jobs (id, server_id, type, status, payload, result)
+		 VALUES ('dismissed','old','firmware_update','failed','{"catalog_path":"old/bios.exe"}',
+		 'Upload outcome unknown. Dismissed locally. The iDRAC queue was not changed.')`,
 		`INSERT INTO jobs (id, server_id, type, status, idrac_job_id) VALUES ('job','old','firmware_update','running','JID_staged')`,
 	} {
 		if _, err := legacy.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"relapse", "ongoing", "healthy", "warning"} {
+		if _, err := legacy.Exec("INSERT INTO servers (id,name,hostname,username,password) VALUES (?, 'fixture',?,'fixture','fixture')", id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []struct {
+		id, status, health, event string
+		seen                      time.Time
+	}{
+		{"relapse", "offline", "OK", "server_offline", time.Date(2026, 1, 1, 15, 0, 0, 0, time.FixedZone("CET", 3600))},
+		{"ongoing", "offline", "OK", "server_offline", time.Date(2026, 1, 1, 13, 30, 0, 0, time.FixedZone("CET", 3600))},
+		{"healthy", "online", "OK", "health_critical", time.Time{}},
+		{"warning", "online", "Warning", "health_critical", time.Time{}},
+	} {
+		if _, err := legacy.Exec(`INSERT INTO server_cache(server_id,status,last_seen,system_json) VALUES (?,?,?,json_object('Status',json_object('Health',?)))`, row.id, row.status, row.seen, row.health); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacy.Exec("INSERT INTO notification_dedup VALUES (?,?,'2026-01-01 13:00:00')", row.id, row.event); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -52,8 +77,12 @@ func TestUpgradePreservesExistingCacheAndJobAndAddsHostKeyStorage(t *testing.T) 
 	}
 	defer db.Close()
 	var preserved []string
-	if err := db.Select(&preserved, "SELECT event FROM notification_dedup"); err != nil || !reflect.DeepEqual(preserved, []string{"health_critical"}) {
+	if err := db.Select(&preserved, "SELECT server_id||':'||event FROM notification_dedup ORDER BY server_id"); err != nil || !reflect.DeepEqual(preserved, []string{"old:health_critical", "ongoing:server_offline"}) {
 		t.Fatalf("migration must release the recovered outage and retain the current critical alert: %v, %v", preserved, err)
+	}
+	var previous string
+	if err := db.Get(&previous, "SELECT job_id FROM firmware_retries WHERE server_id='old' AND catalog_path='old/bios.exe'"); err != nil || previous != "dismissed" {
+		t.Fatalf("legacy dismissal lost: %q, %v", previous, err)
 	}
 	var tlsVerify bool
 	if err := db.Get(&tlsVerify, `SELECT tls_verify FROM servers WHERE id='old'`); err != nil || tlsVerify {

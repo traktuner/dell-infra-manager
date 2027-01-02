@@ -18,6 +18,15 @@ import type {
 
 const BASE = '/api/v1';
 
+class RetryRequired extends Error {
+	previousJob: string;
+
+	constructor(message: string, previousJob: string) {
+		super(message);
+		this.previousJob = previousJob;
+	}
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
 	const res = await fetch(BASE + path, {
 		method,
@@ -26,6 +35,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 	});
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({ error: res.statusText }));
+		if (res.status === 409 && typeof err.retry_of === 'string' && err.retry_of) {
+			throw new RetryRequired(err.error, err.retry_of);
+		}
 		throw new Error(err.error ?? res.statusText);
 	}
 	if (res.status === 204) return undefined as T;
@@ -90,17 +102,26 @@ export const api = {
 				'GET',
 				`/servers/${id}/firmware/available${refresh ? '?refresh=1' : ''}`
 			),
-		update: (id: string, update: AvailableUpdate) =>
-			request<{ job_id: string }>('POST', `/servers/${id}/firmware/update`, {
+		update: async (id: string, update: AvailableUpdate, confirmRetry: (warning: string) => boolean) => {
+			const submit = (previousJob?: string) => request<{ job_id: string }>('POST', `/servers/${id}/firmware/update`, {
+				confirm_retry_of: previousJob,
 				component: update.component,
 				inventory_id: update.inventory_id,
 				software_id: update.software_id,
 				catalog_path: update.catalog_path,
 				version: update.available_version,
 				apply_time: 'OnReset'
-			}),
+			});
+			try {
+				return await submit();
+			} catch (error) {
+				if (!(error instanceof RetryRequired)) throw error;
+				if (!confirmRetry(error.message)) return null;
+				return submit(error.previousJob);
+			}
+		},
 		bulkUpdate: (serverIds: string[], component: string, catalogPath: string, version: string) =>
-			request<unknown[]>('POST', '/servers/bulk/firmware/update', {
+			request<{ server_id: string; ok: boolean; error?: string }[]>('POST', '/servers/bulk/firmware/update', {
 				server_ids: serverIds,
 				component,
 				catalog_path: catalogPath,
@@ -128,6 +149,13 @@ export const api = {
 		all: () => request<Job[]>('GET', '/jobs'),
 		forServer: (id: string) => request<Job[]>('GET', `/servers/${id}/jobs`),
 		idrac: (id: string) => request<IDRACJob[]>('GET', `/servers/${id}/jobs/idrac`),
+		deleteLive: async (serverId: string, job: IDRACJob, confirmDelete: () => boolean) => {
+			if (!job.Id || job.Id === '.' || job.Id === '..') throw new Error('Invalid iDRAC job ID.');
+			if (!confirmDelete()) return;
+			await request<void>('DELETE', `/servers/${serverId}/jobs/idrac/${encodeURIComponent(job.Id)}`, {
+				confirm_delete: true, state: job.JobState
+			});
+		},
 		delete: (serverId: string, jobId: string) =>
 			request<void>('DELETE', `/servers/${serverId}/jobs/${jobId}`),
 		dismiss: (serverId: string, jobId: string) =>

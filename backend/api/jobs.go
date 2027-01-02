@@ -87,6 +87,11 @@ func (h *JobsHandler) DismissFirmwareUpload(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Only an uncertain firmware upload can be dismissed. Refresh the job list."})
 		return
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO firmware_retries(server_id,catalog_path,job_id)
+		SELECT server_id, coalesce(json_extract(payload,'$.catalog_path'),''), id FROM jobs WHERE id=?`, jid); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not save firmware retry requirement"})
+		return
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM firmware_uploads WHERE job_id=?", jid); err != nil || tx.Commit() != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not save local dismissal"})
 		return
@@ -108,6 +113,47 @@ func (h *JobsHandler) GetIDRACJobs(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, jobs)
+}
+
+// DeleteIDRACJob targets only the selected remote resource. Local tracking
+// stays intact until the poller observes a terminal state or confirmed removal.
+func (h *JobsHandler) DeleteIDRACJob(c *gin.Context) {
+	id, jid := c.Param("id"), c.Param("jid")
+	var req struct {
+		Confirm bool   `json:"confirm_delete"`
+		State   string `json:"state"`
+	}
+	if !redfish.ValidJobID(jid) || c.ShouldBindJSON(&req) != nil || !req.Confirm {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Confirm deletion of one iDRAC job."})
+		return
+	}
+	release, ok := lockJobQueue(c, id)
+	if !ok {
+		return
+	}
+	defer release()
+	client, err := buildClient(h.db, id)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "could not connect to this server"})
+		return
+	}
+	ctx, cancel := jobMutationContext(c.Request.Context())
+	defer cancel()
+	client = client.WithContext(ctx)
+	current, err := client.GetJob(jid)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	if current.JobState != req.State {
+		c.JSON(http.StatusConflict, gin.H{"error": "The iDRAC job changed. Refresh and check its state before deleting."})
+		return
+	}
+	if err := client.DeleteJob(jid, false); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 // DeleteJob confirms removal with iDRAC when possible. Terminal jobs can also be removed locally when iDRAC is unreachable.
@@ -175,7 +221,9 @@ func (h *JobsHandler) ClearAllJobs(c *gin.Context) {
 		return
 	}
 	var jobs []string
-	if err := h.db.Select(&jobs, `SELECT id FROM jobs WHERE server_id=? AND status IN ('queued','running')`, id); err != nil {
+	if err := h.db.Select(&jobs, `SELECT id FROM jobs WHERE server_id=? AND status IN ('queued','running')
+		AND NOT (type='firmware_update' AND idrac_job_id IS NULL AND EXISTS
+			(SELECT 1 FROM firmware_uploads WHERE job_id=jobs.id))`, id); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not load local jobs"})
 		return
 	}
