@@ -701,7 +701,7 @@ func TestCriticalAlertSurvivesPersistentResetFailure(t *testing.T) {
 		WHEN OLD.event='health_critical' BEGIN SELECT RAISE(ABORT,'persistent failure'); END`)
 	client, health := alertRedfish(t)
 	var state systemPollState
-	for _, value := range []string{"Critical", "OK", "Critical"} {
+	for _, value := range []string{"Critical", "OK", "Critical", "Critical", "Critical"} {
 		health.Store(value)
 		pool.pollSystem(t.Context(), client, "test", "fixture", &state)
 	}

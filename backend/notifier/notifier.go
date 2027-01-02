@@ -54,6 +54,8 @@ func (n *Notifier) Run(ctx context.Context) {
 	// resets here could apply a later recovery ahead of an earlier alert.
 	type key struct{ server, event string }
 	failed := make(map[key]notification)
+	// Keys whose alert was already delivered while the reset is still failing.
+	delivered := make(map[key]bool)
 	for {
 		select {
 		case <-ctx.Done():
@@ -65,21 +67,30 @@ func (n *Notifier) Run(ctx context.Context) {
 			k := key{msg.serverID, msg.event}
 			if msg.resetID != "" {
 				failed[k] = msg
+				delete(delivered, k) // a recovery starts a new incident
 			}
 			if reset, ok := failed[k]; ok {
 				if err := n.clearDedup(ctx, reset); err != nil {
 					log.Printf("notifier: clear %s cooldown before next alert: %v", msg.event, err)
 				} else {
 					delete(failed, k)
+					if delivered[k] {
+						// The reset also removed the mark of the mail that was just sent.
+						n.markSent(k.server, k.event)
+						delete(delivered, k)
+					}
 				}
 			}
 			if msg.resetID != "" {
 				continue
 			}
 			// A failed reset leaves the previous incident's suppression in
-			// place. Prefer duplicate mail while retrying it to a lost alert.
-			_, resetPending := failed[k]
-			n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body, resetPending)
+			// place. Send the new incident's alert once despite it.
+			if _, resetPending := failed[k]; !resetPending {
+				n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body, false)
+			} else if !delivered[k] {
+				delivered[k] = n.send(ctx, msg.event, msg.serverID, msg.subject, msg.body, true)
+			}
 		}
 	}
 }
@@ -170,34 +181,36 @@ func (n *Notifier) Send(event, serverID, subject, body string) {
 	n.send(context.Background(), event, serverID, subject, body, false)
 }
 
-func (n *Notifier) send(ctx context.Context, event, serverID, subject, body string, skipDedup bool) {
+// send reports whether the mail was handed to the relay.
+func (n *Notifier) send(ctx context.Context, event, serverID, subject, body string, skipDedup bool) bool {
 	settings, err := n.LoadSettings()
 	if err != nil || !settings.Enabled || settings.SMTPHost == "" {
-		return
+		return false
 	}
 	if !n.eventEnabled(settings, event) {
-		return
+		return false
 	}
 	dedupKey := serverID
 	if dedupKey == "" {
 		dedupKey = "_global"
 	}
 	if !skipDedup && n.recentlySent(dedupKey, event) {
-		return
+		return false
 	}
 
 	recipients, err := parseRecipients(settings.Recipients)
 	if err != nil || len(recipients) == 0 {
 		log.Printf("notifier: no recipients configured (recipients=%q)", settings.Recipients)
-		return
+		return false
 	}
 
 	if err := n.smtpSend(ctx, settings, recipients, subject, body); err != nil {
 		log.Printf("notifier: SMTP send failed: %v", err)
-		return
+		return false
 	}
 	n.markSent(dedupKey, event)
 	log.Printf("notifier: %s [%s] sent to %d recipient(s)", event, dedupKey, len(recipients))
+	return true
 }
 
 // TestSend ignores the enable flag and dedup — used by the "Send Test Email"
