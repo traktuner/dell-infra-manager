@@ -145,7 +145,6 @@ func (a *oidcAuth) callback(c *gin.Context) {
 		fail()
 		return
 	}
-	setAuthCookie(c, flowCookie, "", -1)
 	if q.Has("error") || len(q["code"]) != 1 || (q.Has("iss") && (len(q["iss"]) != 1 || q.Get("iss") != a.cfg.Issuer)) {
 		fail()
 		return
